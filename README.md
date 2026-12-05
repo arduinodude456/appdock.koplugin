@@ -12,7 +12,7 @@ Forget what I said. Why should anyone want to do this? But after all it is possi
 # Announcements
 
 ## INFO: AppDock 10 Requirements
-*AppDock 10 will be released on 15th December, 2026.*
+*AppDock 10 will be released on 30th December, 2026.*
 #### IMPORTANT
 **AppDock 10 supports only Kobo based eReaders on Firmware <5.x. 5.x support will be added in AppDock 10.1.x**
 #### Changes
