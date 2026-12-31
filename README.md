@@ -1,8 +1,9 @@
 # AppDock
+<img width="1600" height="2560" alt="160269" src="https://github.com/user-attachments/assets/74dd81db-a17c-43b5-b2b1-5a1296c5de46" />
+
 <img width="1072" height="1448" alt="92807" src="https://github.com/user-attachments/assets/fece3766-8a9d-4144-a9e7-87f097898412" />
 
 
-<img width="1600" height="2560" alt="77304" src="https://github.com/user-attachments/assets/2c1a97f4-b0f4-4fbc-b9c4-87858b2b7a28" />
 
 Hi there, it's arduinodude456! I have to tel u something. **You can now use YouTube on your eReader!**
 Forget what I said. Why should anyone want to do this? But after all it is possible.
