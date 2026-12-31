@@ -7,10 +7,12 @@ tools that the user installs once:
 * `yt-dlp` resolves and downloads a video,
 * `ffmpeg` decodes it to grey frames and extracts the companion WAV file.
 
-FFmpeg performs the 1-bit dithering by default for speed; its `monow` bit sense
-is probed at runtime. The optional AppDock Bayer mode uses the same 8x8 ordered
-matrix as the `videoplayer.koplugin` release "Snake". Existing BWR1 videos
-remain readable; new AppDock output uses compressed BWR2.
+FFmpeg only decodes and scales to 8-bit grey (the builds that exist for readers
+often lack a usable `monow` output). The 1-bit conversion is always done by
+AppDock with the 8x8 ordered matrix of the `videoplayer.koplugin` release
+"Snake", optionally with a contrast or brightness curve baked into the lookup
+tables. Existing BWR1 videos remain readable; new AppDock output uses compressed
+BWR2.
 
 Playback is handled by `appdock_player.lua` and stays inside `context.dimen`.
 --]]--
@@ -43,6 +45,9 @@ local AppDockKeyboard = require("appdock_keyboard")
 local BWR = require("appdock_bwr")
 local DAppLogo = require("appdock_logo")
 local Player = require("appdock_player")
+local LiveEngine = require("appdock_livestream")
+local Pipe = require("appdock_pipe")
+local logger = require("logger")
 
 local Screen = Device.screen
 
@@ -364,30 +369,68 @@ function YouTube.parseProgress(text)
     return last
 end
 
--- YouTube's default browser clients have recently been switched to streaming
--- modes that frequently return expired or forbidden media URLs to yt-dlp. The
--- Android client still supplies a direct, modest-quality stream, which is a
--- better fit for this E-Ink converter and does not require a JS runtime.
-local YOUTUBE_PLAYER_CLIENT = "youtube:player_client=android"
+-- No player client is forced: a pinned client stops working when YouTube
+-- changes it, while yt-dlp's own defaults follow with each release.
 
-function YouTube.buildDownloadCommand(ytdlp, ffmpeg, source_file, source, max_height)
+-- opts.short: YouTube Shorts. A single progressive MP4 stream needs no second
+-- stream and no merge step, so it is tried first for Shorts and for 360p (where
+-- the quality is the same anyway); the original chain stays as the fallback.
+function YouTube.buildDownloadCommand(ytdlp, ffmpeg, source_file, source, max_height, opts)
+    opts = opts or {}
     local height = tonumber(max_height) or 480
     local format = string.format(
         "bv*[height<=%d][ext=mp4]+ba[ext=m4a]/b[height<=%d]/bv*[height<=%d]+ba/b[height<=%d]/b",
         height, height, height, height
     )
+    if opts.short or height <= 360 then
+        format = string.format("b[height<=%d][ext=mp4]/", height) .. format
+    end
     return shellQuote(ytdlp)
-        .. " --no-playlist --newline --no-warnings --no-cache-dir"
-        .. " --extractor-args " .. shellQuote(YOUTUBE_PLAYER_CLIENT)
-        -- YouTube serves the selected stream as DASH fragments. Fetching four of
-        -- them at a time is yt-dlp's documented way to use the available
-        -- bandwidth and shortens the download noticeably on reader Wi-Fi.
-        .. " --concurrent-fragments 4"
+        .. " --no-playlist --newline --no-warnings --no-cache-dir --no-mtime"
+        -- YouTube serves the selected stream as DASH fragments. Fetching several
+        -- of them at once uses the available reader Wi-Fi bandwidth.
+        .. " --concurrent-fragments 6"
+        .. " --retries 3 --fragment-retries 3 --socket-timeout 20"
         .. " --merge-output-format mp4"
         .. " --ffmpeg-location " .. shellQuote(ffmpeg)
         .. " -f " .. shellQuote(format)
         .. " -o " .. shellQuote(source_file)
         .. " " .. shellQuote(source)
+end
+
+-- Streaming pipeline: yt-dlp writes the media to stdout while it downloads and
+-- ffmpeg decodes it right away. Video leaves ffmpeg as raw grey frames on
+-- stdout (read by AppDock), audio as raw PCM in a file that keeps growing.
+-- A single progressive MP4 (normally 360p with audio) is preferred because it
+-- is written in playback order; merged DASH streams are tried as the fallback.
+-- opts: filter, pcm_path, dl_log, ff_log, max_height, max_duration, threads
+function YouTube.buildStreamCommand(ytdlp, ffmpeg, source, opts)
+    opts = opts or {}
+    local height = tonumber(opts.max_height) or 480
+    local format = string.format(
+        "b[height<=%d][ext=mp4]/bv*[height<=%d][ext=mp4]+ba[ext=m4a]/b[height<=%d]/b",
+        height, height, height)
+    local download = shellQuote(ytdlp)
+        .. " --no-playlist --newline --no-warnings --no-cache-dir --no-mtime"
+        .. " --retries 3 --fragment-retries 3 --socket-timeout 20"
+        .. " --ffmpeg-location " .. shellQuote(ffmpeg)
+        .. " -f " .. shellQuote(format)
+        .. " -o - " .. shellQuote(source)
+        .. " 2>" .. shellQuote(opts.dl_log or "/dev/null")
+    local input = opts.input_file and shellQuote(opts.input_file) or "pipe:0"
+    local decode = shellQuote(ffmpeg)
+        .. " -nostdin -hide_banner -loglevel error"
+        .. " -threads " .. tostring(opts.threads or 2) .. " -filter_threads 1"
+        .. " -skip_loop_filter all -flags2 +fast"
+        .. ((tonumber(opts.max_duration) or 0) > 0 and (" -t " .. tostring(opts.max_duration)) or "")
+        .. ((tonumber(opts.start_at) or 0) > 0 and string.format(" -ss %.2f", tonumber(opts.start_at)) or "")
+        .. " -i " .. input
+        .. " -map 0:v:0 -an -sn -dn -vf " .. shellQuote(opts.filter)
+        .. " -pix_fmt gray -f rawvideo pipe:1"
+        .. " -map 0:a:0? -vn -sn -dn -ar 44100 -ac 2 -f s16le -y " .. shellQuote(opts.pcm_path)
+        .. " 2>" .. shellQuote(opts.ff_log or "/dev/null")
+    if opts.input_file then return decode end
+    return download .. " | " .. decode
 end
 
 -- Keep the visible failure reason short and actionable. The complete yt-dlp
@@ -412,21 +455,17 @@ function YouTube.describeDownloadFailure(log)
     return _("The download failed. See the yt-dlp details below.")
 end
 
--- ffmpeg filter chain that letterboxes the source into the BWR2 frame.
-function YouTube.buildFilter(width, height, fps, dithered, color_mode)
-    -- The normal monochrome path immediately reduces the scaled image to one
-    -- bit, so Lanczos detail is discarded by the next filter while consuming a
-    -- large part of the conversion time. Keep Lanczos only for the explicitly
-    -- selected Snake-compatible Bayer path; FFmpeg's monow and BRC2 RGB paths
-    -- use its much faster scaler without changing their output contracts.
-    local scale_flags = (color_mode or dithered) and "fast_bilinear" or "lanczos"
-    local chain = string.format(
+-- ffmpeg filter chain that letterboxes the source into the BWR2 frame. Output
+-- is always grey (or rgb24 for color mode); the 1-bit step happens in AppDock.
+-- Sources are usually smaller than the reader screen, so a plain bilinear
+-- scaler is both faster than Lanczos and free of ringing before the dither.
+function YouTube.buildFilter(width, height, fps, color_mode)
+    local scale_flags = color_mode and "fast_bilinear" or "bilinear"
+    return string.format(
         "fps=%s,scale=%d:%d:force_original_aspect_ratio=decrease:flags=%s,"
             .. "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=white,format=%s",
         tostring(fps), width, height, scale_flags, width, height, color_mode and "rgb24" or "gray"
     )
-    if dithered then chain = chain .. ",format=monow" end
-    return chain
 end
 
 function YouTube.frameSize(percent)
@@ -439,6 +478,8 @@ function YouTube.frameSize(percent)
 end
 
 local RESOLUTIONS = { 100, 75, 50, 35 }
+local STREAM_PERCENTS = { 25, 35, 50, 75, 100 }
+YouTube.STREAM_PERCENTS = STREAM_PERCENTS
 local FRAME_RATES = { 7.5, 10, 12, 15 }
 local DURATIONS = { 60, 180, 600, 0 }
 
@@ -479,6 +520,7 @@ end
 
 local TOOL_FOLDERS = {
     "/mnt/onboard/.adds/appdock/tools",
+    "/mnt/onboard/.adds/docklauncher/tools",
     "/mnt/onboard/.adds/koreader/tools",
     "/mnt/us/extensions/appdock/tools",
     "/usr/local/bin",
@@ -497,12 +539,19 @@ local function isExecutable(path)
     return true
 end
 
+local which_cache = {}
 local function whichCommand(name)
+    local hit = which_cache[name]
+    if hit and (hit.path or os.time() - hit.time < 30) then return hit.path end
     local pipe = io.popen("command -v " .. name .. " 2>/dev/null", "r")
     if not pipe then return nil end
     local path = pipe:read("*l")
     pipe:close()
-    if path and path ~= "" then return trim(path) end
+    if path and path ~= "" then
+        which_cache[name] = { path = trim(path), time = os.time() }
+        return which_cache[name].path
+    end
+    which_cache[name] = { path = nil, time = os.time() }
     return nil
 end
 
@@ -833,10 +882,16 @@ local DEFAULT_SETTINGS = {
     fps = 12,
     max_duration = 180,
     max_height = 480,
-    dither = "ffmpeg",
+    dither = "bayer",
     color_mode = false,
     color_dither = true,
     audio_video_delay = 0,
+    -- Play while the video is still being converted (see _startStream).
+    stream = true,
+    stream_save = true,
+    -- Frame size of live playback in percent of the screen; changeable while
+    -- a video plays (see YouTube:restartLive).
+    stream_percent = 50,
 }
 
 local AUDIO_VIDEO_DELAYS = { 0, 0.1, 0.25, 0.5, 1, 2 }
@@ -860,9 +915,16 @@ local function normalizeSettings(values)
     values.max_duration = duration and duration >= 0 and duration <= 3600 and math.floor(duration) or DEFAULT_SETTINGS.max_duration
     values.max_height = allowed_heights[height] and height or DEFAULT_SETTINGS.max_height
     values.audio_video_delay = delay and delay >= 0 and delay <= 60 and delay or DEFAULT_SETTINGS.audio_video_delay
-    values.dither = values.dither == "bayer" and "bayer" or "ffmpeg"
+    -- "ffmpeg" was the old default (ffmpeg did the 1-bit step); it maps to the
+    -- AppDock converter now.
+    values.dither = (values.dither == "contrast" or values.dither == "bright") and values.dither or "bayer"
     values.color_mode = values.color_mode == true
     values.color_dither = values.color_dither ~= false
+    values.stream = values.stream ~= false
+    values.stream_save = values.stream_save ~= false
+    local live_percent = tonumber(values.stream_percent)
+    values.stream_percent = ({ [25] = true, [35] = true, [50] = true, [75] = true, [100] = true })[live_percent]
+        and live_percent or DEFAULT_SETTINGS.stream_percent
     return values
 end
 
@@ -1440,31 +1502,550 @@ function YouTube:_startToolBootstrap(instance, context, defer_rebuild)
     return true
 end
 
--- Runs a small ffmpeg job and reads the first output byte, to learn how this
--- ffmpeg build writes `monow`. Returns true when bit 1 means black.
-function YouTube._probeMonow(ffmpeg, width, height, filter)
-    local directory = jobDirectory()
-    if not directory then return nil end
-    local input_path = directory .. "/probe.gray"
-    local output_path = directory .. "/probe.mono"
-    local ok_input = writeFile(input_path, string.rep("\255", 64 * 64))
-    if not ok_input then
-        cleanupDirectory(directory)
-        return nil
+----------------------------------------------------------------
+-- Live streaming (play while loading)
+----------------------------------------------------------------
+
+-- While the video plays, the converter must not starve the painting of frames
+-- on the single UI thread: a small CPU budget per turn keeps both responsive.
+local STREAM_CPU_BUDGET_PLAYING = 0.045
+local STREAM_CPU_BUDGET_PREROLL = 0.25
+local STREAM_MAX_PERCENT = 50      -- streaming frame size cap (percent of screen)
+local STREAM_MAX_FPS = 8            -- streaming frame rate cap
+local STREAM_MIN_PREROLL = 3          -- seconds of video buffered before play
+local STREAM_MAX_PREROLL = 90
+local STREAM_IDLE_INTERVAL = 0.08     -- no frame ready yet (network or decode)
+local STREAM_FULL_INTERVAL = 0.2      -- buffer window full: converter rests
+local STREAM_WAIT_INTERVAL = 0.5      -- ready, but the DApp is not in front
+
+local function describeLog(text)
+    text = trim(tostring(text or ""):gsub("%s+", " "))
+    return text:sub(-300)
+end
+
+-- Writes `pcm_path` (raw s16le) as a standard WAV file, the companion that the
+-- library player expects next to a saved .bwr video.
+local function pcmToWav(pcm_path, wav_path, rate, channels)
+    local input = io.open(pcm_path, "rb")
+    if not input then return false end
+    local size = input:seek("end") or 0
+    input:seek("set", 0)
+    local output = io.open(wav_path, "wb")
+    if not output or size <= 0 then
+        input:close()
+        if output then output:close() os.remove(wav_path) end
+        return false
     end
-    local command = shellQuote(ffmpeg)
-        .. " -nostdin -hide_banner -loglevel error -f rawvideo -pix_fmt gray -s 64x64"
-        .. " -i " .. shellQuote(input_path)
-        .. " -vf " .. shellQuote(filter)
-        .. " -frames:v 1 -pix_fmt monow -f rawvideo " .. shellQuote(output_path) .. " 2>/dev/null"
-    os.execute(command)
-    local first_byte = readFile(output_path)
-    cleanupDirectory(directory)
-    if not first_byte or #first_byte < 1 then return nil end
-    local value = first_byte:byte(1)
-    if value == 0 then return true end
-    if value == 255 then return false end
-    return nil
+    size = size - size % (channels * 2)
+    local put32, put16 = BWR.putU32, BWR.putU16
+    output:write("RIFF" .. put32(36 + size) .. "WAVEfmt " .. put32(16) .. put16(1) .. put16(channels)
+        .. put32(rate) .. put32(rate * channels * 2) .. put16(channels * 2) .. put16(16)
+        .. "data" .. put32(size))
+    local remaining = size
+    while remaining > 0 do
+        local chunk = input:read(math.min(65536, remaining))
+        if not chunk or #chunk == 0 then break end
+        output:write(chunk)
+        remaining = remaining - #chunk
+    end
+    output:close()
+    input:close()
+    if remaining > 0 then os.remove(wav_path) return false end
+    return true
+end
+
+-- Starts the live pipeline for a normal video. Returns true when it runs; false
+-- leaves the job untouched so the caller can use the classic download path.
+function YouTube:_startStream(instance, context, job, spec, settings, tools)
+    -- spec.piped: yt-dlp feeds ffmpeg directly, so playback starts while the
+    -- video is still downloading (no waiting). Otherwise the video was
+    -- downloaded completely first (job.source_file) and only the conversion
+    -- runs live.
+    local piped = spec.piped == true
+    if settings.stream == false or settings.color_mode == true then return false end
+    if spec.short == true or spec.prefetch == true then return false end
+    -- Streaming has to convert faster than real time, so it uses a lighter
+    -- profile than a saved video: at most half size and 8 fps.
+    -- The live size is its own setting (default 50%) and can be changed while
+    -- a video plays; larger frames may make the player buffer on slow readers.
+    local start_at = math.max(0, tonumber(spec.start_at) or 0)
+    local width, height = YouTube.frameSize(tonumber(settings.stream_percent) or STREAM_MAX_PERCENT)
+    settings = setmetatable({ fps = math.min(tonumber(settings.fps) or 12, STREAM_MAX_FPS) }, { __index = settings })
+    local tone = settings.dither == "contrast" and "contrast"
+        or (settings.dither == "bright" and "bright" or "normal")
+    local encoder = BWR.newEncoder(width, height, tone)
+    if not encoder then return false end
+
+    job.dl_log = job.work .. "/stream-dl.log" -- unused for a local file
+    job.ff_log = job.work .. "/stream-ff.log"
+    -- The raw audio grows by about 170 kB per second. /tmp is RAM on most
+    -- readers, so with "keep a copy" it is written next to the video instead.
+    job.pcm = settings.stream_save and (job.partial_target .. ".pcm") or (job.work .. "/audio.pcm")
+    os.remove(job.pcm)
+    local command = YouTube.buildStreamCommand(tools.ytdlp, tools.ffmpeg, spec.source, {
+        filter = YouTube.buildFilter(width, height, settings.fps, false),
+        pcm_path = job.pcm,
+        input_file = (not piped) and job.source_file or nil,
+        dl_log = job.dl_log,
+        ff_log = job.ff_log,
+        max_height = settings.max_height,
+        max_duration = settings.max_duration,
+        threads = FFMPEG_DECODE_THREADS,
+        start_at = start_at,
+    })
+    local pid_path = job.work .. "/stream.pid"
+    os.remove(pid_path)
+    local inner = "echo $$ >" .. shellQuote(pid_path) .. "; " .. command
+    -- setsid gives the pipeline its own process group so that cancelling can
+    -- stop yt-dlp and ffmpeg together; without it the closed pipe ends them.
+    local launch = "if command -v setsid >/dev/null 2>&1; then exec setsid sh -c "
+        .. shellQuote(inner) .. "; else exec sh -c " .. shellQuote(inner) .. "; fi"
+    local pipe = io.popen(launch, "r")
+    if not pipe then return false end
+    local reader = Pipe.new(pipe, width * height)
+    if not reader then
+        pcall(function() pipe:close() end)
+        return false
+    end
+
+    job.stream = true
+    job.from_file = not piped
+    job.piped = piped or nil
+    job.reader = reader
+    job.stream_pid_path = pid_path
+    job.encoder = encoder
+    job.width, job.height = width, height
+    job.fps = settings.fps
+    job.frame_bytes = width * height
+    job.stage = "stream"
+    job.stage_message = _("Connecting…")
+    job.interval = STREAM_IDLE_INTERVAL
+    job.percent = 0
+    job.live = LiveEngine.new({
+        width = width,
+        height = height,
+        fps = settings.fps,
+        duration = spec.duration and spec.duration - start_at > 0
+            and (settings.max_duration > 0 and math.min(spec.duration - start_at, settings.max_duration)
+                or spec.duration - start_at)
+            or nil,
+        pcm_path = job.pcm,
+        video_delay = settings.audio_video_delay,
+        report = function(message) self:_streamStatus(instance, context, message) end,
+        on_close = function() self:_closeStream(job) end,
+    })
+    job.expected_seconds = job.live.expected_duration
+    job.start_at = start_at
+
+    -- A copy that starts in the middle of the video would be useless.
+    if settings.stream_save and start_at <= 0 then
+        local handle = io.open(job.partial_target, "wb")
+        if handle then
+            local writer = BWR.newWriter(handle, width, height, settings.fps)
+            if writer then
+                job.handle, job.writer = handle, writer
+            else
+                handle:close()
+                os.remove(job.partial_target)
+            end
+        end
+    end
+    return true
+end
+
+-- Player messages ("Buffering…") are shown in the note line. E-Ink refreshes
+-- are expensive, so repeated messages are throttled.
+function YouTube:_streamStatus(instance, context, message)
+    local state = self:_state(instance)
+    if state.note == message then return end
+    state.note = message
+    local now = monotonicNow()
+    if state.note_refresh_at and now - state.note_refresh_at < 1.5 and message ~= "" then return end
+    state.note_refresh_at = now
+    if hostIsActive(context) and context and context.requestRefresh then context.requestRefresh("ui") end
+end
+
+function YouTube:_stopStreamProcess(job)
+    if job.stream_pid_path then
+        local text = readFile(job.stream_pid_path) or ""
+        local pid = tonumber(text:match("%d+"))
+        if pid and pid > 1 then self:_killDetached({ pid = pid }) end
+    end
+    if job.reader then
+        job.reader:close()
+        job.reader = nil
+    end
+    job.pipe = nil
+end
+
+-- Idempotent: ends the pipeline, drops the buffered frames and removes the
+-- temporary audio. Runs when the player closes the stream or a job is cancelled.
+function YouTube:_closeStream(job)
+    if job.stream_closed then return end
+    job.stream_closed = true
+    self:_stopStreamProcess(job)
+    if job.handle then
+        pcall(function() job.handle:close() end)
+        job.handle, job.writer = nil, nil
+    end
+    if job.partial_target and not job.saved then os.remove(job.partial_target) end
+    local live = job.live
+    if live then
+        live.on_close = nil
+        live:close()
+        if self.player and self.player.engine == live then self.player.engine = nil end
+    end
+    if job.tick then UIManager:unschedule(job.tick) end
+    if job.pcm then
+        os.remove(job.pcm)
+        os.remove(job.pcm .. ".tailpid")
+    end
+    cleanupDirectory(job.work)
+    releaseConversion(job)
+    local state = job.instance and self:_state(job.instance)
+    if state then
+        if state.job == job then state.job = nil end
+        if state.stream_entry and state.stream_entry.job == job then state.stream_entry = nil end
+    end
+end
+
+-- Switches from the progress pane to the player and starts playback.
+function YouTube:_beginLivePlayback(instance, context, job)
+    if not hostIsActive(context) then return false end
+    local state = self:_state(instance)
+    local live = job.live
+    if not live or live.closed then return false end
+    self:_hideLoader(job)
+    local path = "stream://" .. tostring(job.video_id or job.title or "video")
+    self:stopInline(instance)
+    self.player.engine = live
+    self.player.path = path
+    self.player.note = ""
+    state.stream_entry = {
+        path = path,
+        name = path,
+        title = job.title,
+        subtitle = "YouTube · " .. _("live"),
+        duration = live.duration,
+        value = (job.start_at or 0) > 0
+            and string.format("%s · %s %s", formatDuration((live.expected_duration or 0) + job.start_at),
+                _("from"), formatDuration(job.start_at))
+            or formatDuration(live.expected_duration),
+        size = 0,
+        modified = os.time(),
+        has_audio = live.audio ~= nil and live.audio:isAvailable() == true,
+        stream = true,
+        video_card = true,
+        job = job,
+    }
+    state.selected_path = path
+    state.inline_playing = path
+    state.view = "home"
+    state.watching = true
+    state.inline_rebuild = true
+    state.note = ""
+    job.live_started = true
+    local started, start_error = live:play()
+    if not started then
+        self:_notify(instance, context, start_error or _("The video cannot be played."))
+    end
+    if job.stream_done and state.job == job then state.job = nil end
+    if context and context.requestRebuild then context.requestRebuild("ui") end
+    return true
+end
+
+-- How many seconds must be ready before playback may start without stalling.
+-- If the device converts faster than real time a few seconds are enough;
+-- otherwise the missing lead is buffered up front (bounded by the window).
+function YouTube:_streamPreroll(job)
+    local live = job.live
+    local needed = STREAM_MIN_PREROLL
+    local elapsed = monotonicNow() - (job.first_frame_at or monotonicNow())
+    if elapsed >= 1.5 and job.frames > 0 then
+        local speed = (job.frames / elapsed) / job.fps -- video seconds per second
+        job.speed = speed
+        if speed < 1.1 then
+            local total = job.expected_seconds or 30
+            needed = total * (1 - speed) * 1.1
+        end
+    end
+    local window = live.max_frames / job.fps * 0.9
+    return clamp(needed, STREAM_MIN_PREROLL, math.min(STREAM_MAX_PREROLL, window))
+end
+
+-- Reads one frame from the ffmpeg pipe without blocking the UI.
+-- Returns frame | nil (nothing yet) | false (end of stream).
+local function readStreamFrame(job)
+    if not job.reader then return false end
+    return job.reader:readFrame()
+end
+
+function YouTube:_tickStream(instance, context, job)
+    local state = self:_state(instance)
+    if job.stream_closed then return end
+    local live = job.live
+
+    if job.stream_done then
+        -- Everything has been converted but the DApp was not in front yet.
+        if not job.live_started then
+            if not self:_beginLivePlayback(instance, context, job) then
+                UIManager:scheduleIn(STREAM_WAIT_INTERVAL, job.tick)
+            end
+        end
+        return
+    end
+    if not job.reader or not job.encoder or not live then
+        return self:_streamFallback(instance, context, job)
+    end
+
+    local interval = STREAM_IDLE_INTERVAL
+    if not live:isFull() then
+        local budget = job.live_started and STREAM_CPU_BUDGET_PLAYING or STREAM_CPU_BUDGET_PREROLL
+        local started = os.clock()
+        while true do
+            if live:isFull() then interval = STREAM_FULL_INTERVAL break end
+            local frame = readStreamFrame(job)
+            if frame == nil then interval = STREAM_IDLE_INTERVAL break end
+            if frame == false then return self:_finishStream(instance, context, job) end
+            local packed_ok, packed = pcall(job.encoder.pack, job.encoder, frame)
+            if not packed_ok or not packed then
+                if job.live_started then
+                    return self:_finishStream(instance, context, job, _("The video frame encoder failed."))
+                end
+                return self:_streamFallback(instance, context, job)
+            end
+            if job.writer then
+                local write_ok, written = pcall(function() return job.writer:writeFrame(packed) end)
+                if not write_ok or not written then
+                    -- Saving is optional: playback continues without it.
+                    pcall(function() job.handle:close() end)
+                    os.remove(job.partial_target)
+                    job.handle, job.writer = nil, nil
+                end
+            end
+            live:pushFrame(packed)
+            job.frames = job.frames + 1
+            job.first_frame_at = job.first_frame_at or monotonicNow()
+            interval = VIDEO_TICK_INTERVAL
+            if os.clock() - started >= budget then break end
+        end
+    else
+        interval = STREAM_FULL_INTERVAL
+    end
+
+    if not job.live_started then
+        local needed = self:_streamPreroll(job)
+        local buffered = live:bufferedSeconds()
+        if job.frames > 0 and buffered >= needed then
+            if self:_beginLivePlayback(instance, context, job) then
+                -- Playback is running now, but the converter must keep reading
+                -- frames. Without this reschedule the tick chain ended here:
+                -- the preroll (a few seconds) played, then the player waited
+                -- for frames that were never converted ("frozen" video while
+                -- the UI stayed responsive).
+                if not job.stream_closed and not job.stream_done then
+                    UIManager:scheduleIn(interval, job.tick)
+                end
+                return
+            end
+            job.stage_message = _("Ready. Open YouTube to start playing.")
+            self:_hideLoader(job)
+        elseif job.frames > 0 then
+            job.percent = clamp(100 * buffered / needed, 1, 99)
+            if needed > STREAM_MIN_PREROLL + 4 then
+                job.stage_message = string.format(
+                    _("This reader converts slower than real time. Buffering %d of %d s first"),
+                    math.floor(buffered), math.ceil(needed))
+            else
+                job.stage_message = string.format(_("Buffering %d of %d s"),
+                    math.floor(buffered), math.ceil(needed))
+            end
+        else
+            local log = readFile(job.dl_log)
+            local percent = log and YouTube.parseProgress(log)
+            job.stage_message = percent and string.format(_("Connecting · loaded %d%%"), math.floor(percent))
+                or _("Connecting…")
+            if log then job.log_tail = describeLog(log) end
+        end
+        setProgressBarPercent(job.progress_widget, job.percent)
+        if job.stage_widget and job.stage_widget.setText then
+            job.stage_widget:setText(fitText(job.stage_message or "", job.stage_widget_width or 160, 11))
+        end
+        if job.loader then
+            self:_updateLoader(job)
+            UIManager:scheduleIn(interval, job.tick)
+            return
+        end
+        local now = monotonicNow()
+        if not job.last_progress_refresh or now - job.last_progress_refresh >= VIDEO_PROGRESS_REFRESH_INTERVAL then
+            job.last_progress_refresh = now
+            if hostIsActive(context) then
+                if context.requestRebuild then context.requestRebuild("fast")
+                elseif context.requestRefresh then context.requestRefresh("fast") end
+            end
+        end
+    end
+    UIManager:scheduleIn(interval, job.tick)
+end
+
+-- ffmpeg reached the end of its output (normal end or the connection broke).
+function YouTube:_finishStream(instance, context, job, forced_problem)
+    local state = self:_state(instance)
+    local live = job.live
+    self:_stopStreamProcess(job)
+    if job.frames == 0 then return self:_streamFallback(instance, context, job) end
+
+    local dl_log = readFile(job.dl_log) or ""
+    local problem = forced_problem
+    if not problem and dl_log:find("ERROR:", 1, true) then problem = YouTube.describeDownloadFailure(dl_log) end
+
+    if job.writer then
+        local finished_ok = pcall(function() return job.writer:finish() end)
+        pcall(function() job.handle:close() end)
+        job.handle, job.writer = nil, nil
+        if finished_ok and not problem and os.rename(job.partial_target, job.target) then
+            job.saved = true
+            if not pcmToWav(job.pcm, job.wav, 44100, 2) then os.remove(job.wav) end
+            self:scanLibrary(instance, context)
+            local appdock = self.appdock
+            if appdock and type(appdock.notify) == "function" then
+                pcall(function()
+                    appdock:notify({
+                        title = _("YouTube video saved"),
+                        message = basename(job.target),
+                        source = _("YouTube"),
+                        app_id = "dapp:youtube",
+                    })
+                end)
+            end
+        else
+            os.remove(job.partial_target)
+        end
+    end
+
+    live:finishInput(problem)
+    job.stream_done = true
+    releaseConversion(job)
+    if job.live_started then
+        if state.job == job then state.job = nil end
+    else
+        job.stage_message = _("Ready. Open YouTube to start playing.")
+        UIManager:scheduleIn(0.01, job.tick)
+    end
+end
+
+-- Streaming did not work (no progressive stream, blocked, ffmpeg refused the
+-- data). Before playback began this switches to the classic path: download,
+-- convert, then play. The error of that path is shown if it fails as well.
+function YouTube:_streamFallback(instance, context, job)
+    local state = self:_state(instance)
+    local dl_log = readFile(job.dl_log) or ""
+    local ff_log = readFile(job.ff_log) or ""
+    if job.live_started or job.stream_fallback_done then
+        job.log_tail = describeLog(dl_log .. " " .. ff_log)
+        return self:_failJob(instance, context, job, _("The live conversion failed.") .. " " .. describeLog(ff_log))
+    end
+    job.stream_fallback_done = true
+    logger.info("appdock youtube: live conversion failed, converting normally", describeLog(dl_log .. " " .. ff_log))
+    self:_stopStreamProcess(job)
+    if job.handle then
+        pcall(function() job.handle:close() end)
+        os.remove(job.partial_target)
+        job.handle, job.writer = nil, nil
+    end
+    local live = job.live
+    job.live = nil
+    if live then
+        live.on_close = nil
+        live:close()
+    end
+    os.remove(job.pcm or "")
+    os.remove((job.pcm or "") .. ".tailpid")
+    job.reader = nil
+    job.stream, job.encoder, job.frames = nil, nil, 0
+    if job.piped then
+        -- Streaming straight from the download failed: download the whole
+        -- video first, then convert it normally.
+        job.piped = nil
+        local settings = self:_settings()
+        local tools = state.tools
+        local command = tools and tools.ytdlp and YouTube.buildDownloadCommand(
+            tools.ytdlp, tools.ffmpeg, job.source_file, job.source, settings.max_height,
+            { short = job.short == true })
+        local handle = command and self:_startDetached(command, job.work, "download")
+        if not handle then
+            return self:_failJob(instance, context, job, _("The download could not be started.")
+                .. " " .. describeLog(dl_log .. " " .. ff_log))
+        end
+        job.download = handle
+        job.stage = "download"
+        job.stage_message = _("Downloading")
+        job.percent = 0
+        job.interval = 1
+        UIManager:scheduleIn(1, job.tick)
+        return
+    end
+    job.stage = "download"
+
+    job.log_tail = describeLog(dl_log)
+    job.percent = 0
+    job.interval = 1
+
+    job.stream_fallback_done = true
+    job.stage = "video"
+    job.stage_message = _("Converting video")
+    job.reader = nil
+    self:_startVideoStage(instance, context, job)
+    if job.stage == "error" then
+        return self:_failJob(instance, context, job, job.stage_message)
+    end
+    UIManager:scheduleIn(VIDEO_TICK_INTERVAL, job.tick)
+end
+
+-- Spinner dialog (AppDock loading animation) for the wait before playback:
+-- download, then the first converted seconds. Tapping outside the card cancels.
+local LOADER_TEXT = {
+    download = "Downloading the video",
+    stream = "Preparing playback",
+    video = "Converting the video",
+    audio = "Extracting audio",
+}
+
+function YouTube:_showLoader(instance, context, job)
+    if job.loader or job.prefetch or not hostIsActive(context) then return end
+    local ok, dialog = pcall(function()
+        return InfoMessage:new{
+            title = "YouTube",
+            text = _(LOADER_TEXT[job.stage] or "Please wait") .. "\n" .. _("Tap outside to cancel"),
+            loading = true,
+            percent = 0,
+            duration = 0,
+            on_tap_outside = function() self:cancelJob(instance, context) end,
+        }
+    end)
+    if not ok or not dialog then return end
+    job.loader, job.loader_stage = dialog, job.stage
+    UIManager:show(dialog)
+end
+
+function YouTube:_updateLoader(job, percent)
+    local dialog = job.loader
+    if not dialog then return end
+    if dialog._closed then job.loader = nil return end
+    if job.loader_stage ~= job.stage then
+        job.loader_stage = job.stage
+        pcall(function()
+            dialog:setText(_(LOADER_TEXT[job.stage] or "Please wait") .. "\n" .. _("Tap outside to cancel"))
+        end)
+    end
+    pcall(function() dialog:setPercent(percent or job.percent or 0) end)
+end
+
+function YouTube:_hideLoader(job)
+    local dialog = job and job.loader
+    if not dialog then return end
+    job.loader = nil
+    pcall(function() dialog:close() end)
 end
 
 function YouTube:_startJob(instance, context, spec)
@@ -1521,6 +2102,7 @@ function YouTube:_startJob(instance, context, spec)
         -- A Shorts prefetch uses the same bounded conversion pipeline but must
         -- not replace the currently visible player pane while it runs.
         prefetch = spec.prefetch == true,
+        short = spec.short == true,
         prefetch_index = spec.prefetch_index,
         duration = spec.duration,
         work = work,
@@ -1537,6 +2119,7 @@ function YouTube:_startJob(instance, context, spec)
             or nil,
         started = os.time(),
         log_tail = "",
+        spec = spec,
     }
     os.remove(job.partial_target)
     if not claimConversion(job) then
@@ -1553,9 +2136,19 @@ function YouTube:_startJob(instance, context, spec)
         job.stage = "video"
         job.stage_message = _("Converting video")
         self:_startVideoStage(instance, context, job)
+    elseif not job.short and not job.prefetch and settings.stream ~= false
+        and settings.color_mode ~= true
+        and self:_startStream(instance, context, job, {
+            short = job.short, prefetch = job.prefetch, piped = true,
+            source = spec.source, duration = spec.duration, start_at = spec.start_at,
+        }, settings, tools) then
+        -- Live pipeline: download and conversion run together, playback
+        -- opens after a few seconds (see _tickStream).
+        job.interval = STREAM_IDLE_INTERVAL
     else
         local command = YouTube.buildDownloadCommand(
-            tools.ytdlp, tools.ffmpeg, job.source_file, spec.source, settings.max_height)
+            tools.ytdlp, tools.ffmpeg, job.source_file, spec.source, settings.max_height,
+            { short = spec.short == true })
         local handle, err = self:_startDetached(command, work, "download")
         if not handle then
             job.stage = "error"
@@ -1566,6 +2159,7 @@ function YouTube:_startJob(instance, context, spec)
     end
 
     if not job.prefetch and context and context.requestRebuild then context.requestRebuild("ui") end
+    if job.stage ~= "error" then self:_showLoader(instance, context, job) end
     if job.stage == "error" then releaseConversion(job) end
     self:_schedule(instance, context)
     return job
@@ -1576,32 +2170,15 @@ function YouTube:_startVideoStage(instance, context, job)
     local tools = self:_state(instance).tools
     local width, height = YouTube.frameSize(settings.resolution_percent)
     local color_mode = settings.color_mode == true
-    local dithered = not color_mode and settings.dither == "ffmpeg"
-
-    local filter = YouTube.buildFilter(width, height, settings.fps, dithered, color_mode)
-    local inversion
-    if dithered then
-        -- The `monow` bit sense is a property of the FFmpeg build, not of the
-        -- frame geometry, so the probe result is kept per binary. A second
-        -- conversion on the same reader then skips the extra FFmpeg run.
-        local state = self:_state(instance)
-        state.monow_inversion = state.monow_inversion or {}
-        inversion = state.monow_inversion[tools.ffmpeg]
-        if inversion == nil then
-            inversion = YouTube._probeMonow(tools.ffmpeg, width, height, filter)
-            if inversion ~= nil then state.monow_inversion[tools.ffmpeg] = inversion end
-        end
-        if inversion == nil then
-            -- Unknown bit sense: fall back to the deterministic Bayer path.
-            dithered = false
-            filter = YouTube.buildFilter(width, height, settings.fps, false)
-            job.log_tail = _("ffmpeg did not report a usable 1-bit mode; AppDock dithers the frames itself.")
-        end
-    end
+    local filter = YouTube.buildFilter(width, height, settings.fps, color_mode)
 
     local encoder, encoder_error
     if color_mode then encoder, encoder_error = BWR.newColorEncoder(width, height)
-    else encoder, encoder_error = BWR.newEncoder(width, height) end
+    else
+        local tone = settings.dither == "contrast" and "contrast"
+            or (settings.dither == "bright" and "bright" or "normal")
+        encoder, encoder_error = BWR.newEncoder(width, height, tone)
+    end
     if not encoder then
         job.stage = "error"
         job.stage_message = encoder_error
@@ -1627,10 +2204,13 @@ function YouTube:_startVideoStage(instance, context, job)
     local error_log = job.work .. "/ffmpeg.log"
     local command = shellQuote(tools.ffmpeg)
         .. " -nostdin -hide_banner -loglevel error -threads " .. tostring(FFMPEG_DECODE_THREADS) .. " -filter_threads 1"
+        -- The picture ends up 1-bit: the in-loop deblocking filter and exact
+        -- reconstruction are wasted work (decoder-side speedups, ffmpeg only).
+        .. " -skip_loop_filter all -flags2 +fast"
         .. " -i " .. shellQuote(job.source_file)
         .. (settings.max_duration > 0 and (" -t " .. tostring(settings.max_duration)) or "")
         .. " -an -sn -dn -vf " .. shellQuote(filter)
-        .. " -pix_fmt " .. (color_mode and "rgb24" or (dithered and "monow" or "gray"))
+        .. " -pix_fmt " .. (color_mode and "rgb24" or "gray")
         .. " -f rawvideo - 2>" .. shellQuote(error_log)
     local pipe = io.popen(command, "r")
     if not pipe then
@@ -1648,13 +2228,10 @@ function YouTube:_startVideoStage(instance, context, job)
     job.handle = handle
     job.writer = writer
     job.pipe = pipe
-    job.dithered = dithered
     job.color_mode = color_mode
     job.color_dither = settings.color_dither ~= false
-    job.invert = inversion == true
     job.error_log = error_log
-    job.frame_bytes = color_mode and (width * height * 3)
-        or (dithered and BWR.frameBytes(width, height) or (width * height))
+    job.frame_bytes = width * height * (color_mode and 3 or 1)
     job.read_buffer, job.read_pos = "", 1
     job.read_batch_bytes = job.frame_bytes * VIDEO_READ_BATCH_FRAMES
     job.percent = 0
@@ -1765,6 +2342,7 @@ function YouTube:_pollAudioStage(job)
 end
 
 function YouTube:_finishJob(instance, context, job, without_audio)
+    self:_hideLoader(job)
     local wav_handle = io.open(job.wav, "rb")
     if wav_handle then
         wav_handle:close()
@@ -1821,6 +2399,11 @@ function YouTube:_failJob(instance, context, job, message)
 end
 
 function YouTube:_cleanupJob(job)
+    self:_hideLoader(job)
+    if job.stream and not job.stream_closed then
+        self:_closeStream(job)
+        return
+    end
     self:_killDetached(job.download)
     self:_killDetached(job.audio)
     if job.pipe then
@@ -1847,6 +2430,39 @@ function YouTube:cancelJob(instance, context)
     if context and context.requestRebuild then context.requestRebuild("ui") end
 end
 
+-- Changes the frame size of a running live video. The converter cannot change
+-- size mid-stream, so the pipeline is restarted at the current position with
+-- the new size (the saved copy of the first part is dropped).
+function YouTube:restartLive(instance, context, percent)
+    local state = self:_state(instance)
+    local entry = state.stream_entry
+    local job = entry and entry.job
+    state.size_picker = false
+    if not job or not job.spec or job.stream_closed then
+        if context and context.requestRebuild then context.requestRebuild("ui") end
+        return
+    end
+    percent = tonumber(percent)
+    local settings = self:_settings()
+    if not percent or percent == settings.stream_percent then
+        if context and context.requestRebuild then context.requestRebuild("ui") end
+        return
+    end
+    local engine = self.player and self.player.engine
+    local elapsed = engine and engine.live and engine:currentTime() or 0
+    local position = (job.start_at or 0) + elapsed
+    local spec = {}
+    for key, value in pairs(job.spec) do spec[key] = value end
+    -- Resume a moment earlier so no word is cut off by the restart.
+    spec.start_at = math.max(0, position - 1)
+    self:_patchSettings({ stream_percent = percent })
+    self:stopInline(instance)
+    self:_closeStream(job) -- no-op when the player already closed it
+    state.watching = false
+    state.stream_entry = nil
+    self:_startJob(instance, context, spec)
+end
+
 function YouTube:_schedule(instance, context)
     local state = self:_state(instance)
     local job = state.job
@@ -1859,6 +2475,7 @@ function YouTube:_tick(instance, context)
     local state = self:_state(instance)
     local job = state.job
     if not job then return end
+    if job.stage == "stream" then return self:_tickStream(instance, context, job) end
     local settings = self:_settings()
 
     if job.stage == "download" then
@@ -1871,6 +2488,7 @@ function YouTube:_tick(instance, context)
             job.log_tail = log:sub(-300)
             local percent = YouTube.parseProgress(log)
             if percent then job.percent = percent * 0.35 end
+            self:_updateLoader(job, percent)
             job.stage_message = percent
                 and string.format(_("Downloading %d%%"), math.floor(percent))
                 or _("Downloading")
@@ -1884,6 +2502,10 @@ function YouTube:_tick(instance, context)
                 job.log_tail = trim((log or ""):sub(-700))
                 self:_failJob(instance, context, job, YouTube.describeDownloadFailure(log))
                 return
+            end
+            if not job.stream_fallback_done and self:_startStream(instance, context, job, { short = job.short, prefetch = job.prefetch }, settings, state.tools) then
+                -- Playback opens after a few seconds of converted video.
+                return self:_tickStream(instance, context, job)
             end
             self:_startVideoStage(instance, context, job)
         end
@@ -1914,7 +2536,6 @@ function YouTube:_tick(instance, context)
             local packed, encode_error
             local packed_ok, packed_result, packed_message = pcall(function()
                 if job.color_mode then return job.encoder:pack(frame, job.color_dither) end
-                if job.dithered then return job.encoder:packPreDithered(frame, job.invert) end
                 return job.encoder:pack(frame)
             end)
             if not packed_ok then
@@ -1965,6 +2586,11 @@ function YouTube:_tick(instance, context)
     setProgressBarPercent(job.progress_widget, job.percent)
     if job.stage_widget and job.stage_widget.setText then
         job.stage_widget:setText(fitText(job.stage_message or "", job.stage_widget_width or 160, 11))
+    end
+    if job.loader and job.stage ~= "error" then
+        self:_updateLoader(job)
+        if state.job == job then UIManager:scheduleIn(job.interval or 1, job.tick) end
+        return
     end
     local refresh_now = monotonicNow()
     local refresh_interval = job.stage == "video" and VIDEO_PROGRESS_REFRESH_INTERVAL or PROGRESS_REFRESH_INTERVAL
@@ -2346,6 +2972,9 @@ local Btn = InputContainer:extend{
     align = "center",
     radius = nil,
     dimen = nil,
+    -- passive: only paints (card backgrounds). Without this an empty Btn
+    -- inserted before other buttons swallowed every tap meant for them.
+    passive = false,
 }
 
 function Btn:init()
@@ -2360,6 +2989,10 @@ function Btn:init()
         max_width = max_w,
         padding = 0,
     }
+    if self.passive then
+        self.ges_events = {}
+        return
+    end
     local events = { TapBtn = { GestureRange:new{ ges = "tap", range = self.dimen } } }
     if self.hold_callback then
         events.HoldBtn = { GestureRange:new{ ges = "hold", range = self.dimen } }
@@ -2379,6 +3012,7 @@ function Btn:paintTo(bb, x, y)
     local text_x = x + math.floor((self.width - size.w) / 2)
     if self.align == "left" then text_x = x + self.pad end
     self.text_widget:paintTo(bb, text_x, y + math.floor((self.height - size.h) / 2))
+    if not self.ges_events.TapBtn then return end
     local range = self.ges_events.TapBtn[1].range
     range.x, range.y, range.w, range.h = x, y, self.width, self.height
     if self.ges_events.HoldBtn then
@@ -2388,7 +3022,9 @@ function Btn:paintTo(bb, x, y)
 end
 
 function Btn:onTapBtn()
-    if self.callback then self.callback() end
+    -- No callback: let the tap reach the widgets behind this one.
+    if not self.callback then return false end
+    self.callback()
     return true
 end
 
@@ -2860,11 +3496,15 @@ function YouTube:cycleSetting(instance, context, key)
     elseif key == "max_height" then
         patch.max_height = YouTube.cycle({ 360, 480, 720 }, settings.max_height)
     elseif key == "dither" then
-        patch.dither = settings.dither == "ffmpeg" and "bayer" or "ffmpeg"
+        patch.dither = YouTube.cycle({ "bayer", "contrast", "bright" }, settings.dither)
     elseif key == "color_mode" then
         patch.color_mode = not settings.color_mode
     elseif key == "color_dither" then
         patch.color_dither = not settings.color_dither
+    elseif key == "stream" then
+        patch.stream = not settings.stream
+    elseif key == "stream_save" then
+        patch.stream_save = not settings.stream_save
     elseif key == "audio_video_delay" then
         patch.audio_video_delay = YouTube.cycle(AUDIO_VIDEO_DELAYS, settings.audio_video_delay)
     end
@@ -2927,6 +3567,11 @@ function YouTube:toggleInline(instance, context, path)
     local state = self:_state(instance)
     if not path then
         self:promptSearch(instance, context)
+        return false
+    end
+    if tostring(path):sub(1, 9) == "stream://" and (state.inline_playing ~= path or not self.player.engine) then
+        state.watching = false
+        self:_notify(instance, context, _("The live stream has ended."))
         return false
     end
     if state.inline_playing ~= path or not self.player.engine then
@@ -3251,7 +3896,12 @@ function YouTube:_buildWatchPane(instance, context, state)
     local library = state.library or self:scanLibrary(instance, context)
     local selected_path = state.inline_playing or state.selected_path
     local selected
+    if state.stream_entry and state.stream_entry.path == selected_path
+        and self.player.engine and self.player.engine.live then
+        selected = state.stream_entry
+    end
     for loop_index, entry in ipairs(library) do
+        if selected then break end
         if entry.path == selected_path then selected = entry; break end
     end
     if not selected then
@@ -3363,9 +4013,21 @@ function YouTube:_buildWatchPane(instance, context, state)
         { text = "⛶  " .. _("Fullscreen"), callback = function()
             self:openInlineFullscreen(instance, context, selected.path)
         end },
-        { text = "↗  " .. _("Share"), callback = function() self:promptLink(instance, context) end },
-        { text = "⇩  " .. _("Download"), callback = function() self:promptSearch(instance, context) end },
-        { text = _("Delete"), callback = function() self:confirmDelete(instance, context, selected) end },
+        selected.stream and { text = "▣  " .. string.format("%d%%", self:_settings().stream_percent), callback = function()
+            state.size_picker = not state.size_picker
+            if context and context.requestRebuild then context.requestRebuild("ui") end
+        end } or { text = "↗  " .. _("Share"), callback = function() self:promptLink(instance, context) end },
+        selected.stream and { text = "↗  " .. _("Share"), callback = function() self:promptLink(instance, context) end }
+            or { text = "⇩  " .. _("Download"), callback = function() self:promptSearch(instance, context) end },
+        { text = selected.stream and _("Close") or _("Delete"), callback = function()
+            if selected.stream then
+                self:stopInline(instance)
+                state.watching = false
+                if context and context.requestRebuild then context.requestRebuild("ui") end
+            else
+                self:confirmDelete(instance, context, selected)
+            end
+        end },
     }
     local action_w = math.floor((main_w - gap * (#actions - 1)) / #actions)
     for action_index, action in ipairs(actions) do
@@ -3381,12 +4043,41 @@ function YouTube:_buildWatchPane(instance, context, state)
     local details_y = actions_y + action_h + gap
     local details_h = scale(46)
     local details = string.format("%s · %s · %s",
-        _("Stored on this device"), humanSize(selected.size), selected.name or "")
-    table.insert(content, Btn:new{
-        text = details, width = main_w, height = details_h, font_size = 10, bold = false,
-        align = "left", background = YT.chip, foreground = YT.chip_fg, radius = scale(12),
-        overlap_offset = { margin, details_y },
-    })
+        selected.stream and _("Streaming live") or _("Stored on this device"),
+        selected.stream and (selected.job and selected.job.writer and _("saving a copy") or _("no copy is saved"))
+            or humanSize(selected.size),
+        selected.stream and "" or (selected.name or ""))
+    if selected.stream and state.size_picker then
+        -- Live size picker: one tap restarts the stream at this position.
+        local current = self:_settings().stream_percent
+        local count = #YouTube.STREAM_PERCENTS
+        local pick_gap = scale(6)
+        local pick_w = math.floor((main_w - pick_gap * (count - 1)) / count)
+        local label = TextWidget:new{
+            text = _("Live size · restarts at this position"),
+            face = Font:getFace("smallinfofont", scale(10)), fgcolor = YT.sub,
+            max_width = main_w, padding = 0,
+        }
+        label.overlap_offset = { margin, details_y }
+        table.insert(content, label)
+        for pick_index, percent in ipairs(YouTube.STREAM_PERCENTS) do
+            local active = percent == current
+            table.insert(content, Btn:new{
+                text = string.format("%d%%", percent), width = pick_w, height = details_h - scale(18),
+                font_size = 12, radius = details_h,
+                background = active and YT.chip_on or YT.chip,
+                foreground = active and YT.chip_on_fg or YT.chip_fg,
+                callback = function() self:restartLive(instance, context, percent) end,
+                overlap_offset = { margin + (pick_index - 1) * (pick_w + pick_gap), details_y + scale(18) },
+            })
+        end
+    else
+        table.insert(content, Btn:new{
+            text = details, width = main_w, height = details_h, font_size = 10, bold = false,
+            align = "left", background = YT.chip, foreground = YT.chip_fg, radius = scale(12),
+            overlap_offset = { margin, details_y },
+        })
+    end
 
     -- Up next.
     local others = {}
@@ -3662,185 +4353,268 @@ function YouTube:_buildJobPane(instance, context, state)
     return content
 end
 
+local SETTINGS_TABS = {
+    { id = "play", title = "Playback" },
+    { id = "picture", title = "Picture" },
+    { id = "storage", title = "Storage" },
+    { id = "tools", title = "Tools" },
+}
+
+-- Settings screen: four tabs, each a short list of cards. Choices show all
+-- their options as pills (one tap selects), switches show On/Off, and every
+-- card says in one line what it changes.
 function YouTube:_buildToolsPane(instance, context, state)
     local width, height = context.dimen.w, context.dimen.h
-    local margin, gap = scale(12), scale(6)
+    local margin, gap = scale(12), scale(8)
     local settings = self:_settings()
     local tools = state.tools or YouTube.detectTools(settings)
-    local content = OverlapGroup:new{
-        dimen = Geom:new{ w = width, h = height },
-        allow_mirroring = false,
-        FrameContainer:new{
-            width = width, height = height, padding = 0, bordersize = 0,
-            background = Blitbuffer.COLOR_WHITE,
-            emptySizedWidget(width, height),
-        },
-    }
-    local back_width = scale(76)
-    local back = Pill:new{
-        text = "‹ " .. _("Back"),
-        width = back_width,
-        height = scale(30),
-        background = Blitbuffer.COLOR_GRAY_8,
+    local content = ytPage(width, height)
+    local inner_w = width - 2 * margin
+    local function rebuild() if context and context.requestRebuild then context.requestRebuild("ui") end end
+    local function set(key, value) self:_patchSettings({ [key] = value }); rebuild() end
+
+    -- Top bar.
+    local top_h = scale(40)
+    local back_w, back_h = scale(44), scale(34)
+    table.insert(content, Btn:new{
+        text = "‹", width = back_w, height = back_h, font_size = 22, bold = false,
+        foreground = YT.fg,
         callback = function()
             state.view = state.bootstrap and state.bootstrap.error and "setup" or "home"
-            context.requestRebuild("ui")
+            rebuild()
         end,
-        overlap_offset = { margin, scale(10) },
-    }
-    table.insert(content, back)
+        overlap_offset = { margin, math.floor((top_h - back_h) / 2) },
+    })
     local title = TextWidget:new{
-        text = _("Video tools"),
-        face = Font:getFace("cfont", scale(17)),
-        bold = true,
-        fgcolor = Blitbuffer.COLOR_BLACK,
-        padding = 0,
+        text = _("Settings"), face = Font:getFace("cfont", scale(17)), bold = true,
+        fgcolor = YT.fg, padding = 0,
     }
-    title.overlap_offset = { margin + back_width + scale(8), scale(14) }
+    title.overlap_offset = { margin + back_w + scale(6), math.floor((top_h - title:getSize().h) / 2) }
     table.insert(content, title)
 
-    local rows = {
-        {
-            title = "yt-dlp",
-            subtitle = tools.ytdlp or _("Not found. Tap to choose the file."),
-            value = tools.ytdlp and _("Found") or _("Missing"),
-            action = function()
-                self:editToolPath(instance, context, "ytdlp_path", _("yt-dlp path"),
-                    _("Choose the yt-dlp executable"))
+    -- Tabs.
+    local tab = state.settings_tab or "play"
+    local tab_y, tab_h = top_h + scale(2), scale(34)
+    local tab_w = math.floor((inner_w - gap * (#SETTINGS_TABS - 1)) / #SETTINGS_TABS)
+    for tab_index, entry in ipairs(SETTINGS_TABS) do
+        local active = entry.id == tab
+        table.insert(content, Btn:new{
+            text = _(entry.title), width = tab_w, height = tab_h, font_size = 11, radius = tab_h,
+            background = active and YT.chip_on or YT.chip,
+            foreground = active and YT.chip_on_fg or YT.chip_fg,
+            callback = function()
+                state.settings_tab = entry.id
+                state.settings_page = 1
+                rebuild()
             end,
-        },
-        {
-            title = "ffmpeg",
-            subtitle = tools.ffmpeg or _("Not found. Tap to choose the file."),
-            value = tools.ffmpeg and _("Found") or _("Missing"),
-            action = function()
-                self:editToolPath(instance, context, "ffmpeg_path", _("ffmpeg path"),
-                    _("Choose the ffmpeg executable"))
-            end,
-        },
-        {
-            title = _("Output folder"),
-            subtitle = self:_outputDirectory(),
-            value = _("Edit"),
-            action = function()
-                self:editToolPath(instance, context, "output_dir", _("Output folder"),
-                    _("Choose the folder for .bwr and .wav files"))
-            end,
-        },
-        {
-            title = _("Dithering"),
-            subtitle = settings.dither == "ffmpeg"
-                and _("ffmpeg converts to 1 bit (fast)")
-                or _("AppDock Bayer matrix (matches the Snake player)"),
-            value = settings.dither == "ffmpeg" and "ffmpeg" or "bayer",
-            action = function() self:cycleSetting(instance, context, "dither") end,
-        },
-        {
-            title = _("Color playback"),
-            subtitle = settings.color_mode
-                and _("Pure red, green, blue, black and white; older videos remain unchanged")
-                or _("Optional five-color output for color E-Ink screens"),
-            value = settings.color_mode and _("On") or _("Off"),
-            action = function() self:cycleSetting(instance, context, "color_mode") end,
-        },
-        {
-            title = _("Color dithering"),
-            subtitle = _("Uses an 8x8 ordered pattern to mix the five exact palette colors"),
-            value = settings.color_dither and _("On") or _("Off"),
-            action = function() self:cycleSetting(instance, context, "color_dither") end,
-        },
-        {
-            title = _("Maximum source quality"),
-            subtitle = _("yt-dlp downloads at most this height"),
-            value = string.format("%dp", settings.max_height),
-            action = function() self:cycleSetting(instance, context, "max_height") end,
-        },
-        {
-            title = _("Resolution"),
-            subtitle = _("Frame size of the converted video"),
-            value = YouTube.resolutionLabel(settings.resolution_percent),
-            action = function() self:cycleSetting(instance, context, "resolution_percent") end,
-        },
-        {
-            title = _("Frame rate"),
-            subtitle = _("Lower rates refresh faster on E-Ink"),
-            value = string.format("%g fps", settings.fps),
-            action = function() self:cycleSetting(instance, context, "fps") end,
-        },
-        {
-            title = _("Video start after audio"),
-            subtitle = _("Positive value delays the video after audio starts"),
-            value = string.format("%g s", settings.audio_video_delay or 0),
-            action = function() self:editAudioVideoDelay(instance, context) end,
-        },
-        {
-            title = _("Maximum length"),
-            subtitle = _("Longer videos need more space and time"),
-            value = YouTube.durationLabel(settings.max_duration),
-            action = function() self:cycleSetting(instance, context, "max_duration") end,
-        },
-    }
-
-    local row_height = scale(44)
-    local top = scale(48)
-    local pager_height = scale(30)
-    local note_height = scale(52) + pager_height
-    local footer_y = height - pager_height - scale(4)
-    local available = math.max(row_height, footer_y - scale(4) - top - gap)
-    local per_page = math.max(1, math.floor(available / (row_height + gap)))
-    local total_pages = math.max(1, math.ceil(#rows / per_page))
-    state.tools_page = clamp(state.tools_page or 1, 1, total_pages)
-    local first_row = (state.tools_page - 1) * per_page
-    for slot = 1, per_page do
-        local row = rows[first_row + slot]
-        if not row then break end
-        local widget = Row:new{
-            title = row.title,
-            subtitle = row.subtitle,
-            value = row.value,
-            width = width - 2 * margin,
-            height = row_height,
-            callback = row.action,
-        }
-        widget.overlap_offset = { margin, top + (slot - 1) * (row_height + gap) }
-        table.insert(content, widget)
+            overlap_offset = { margin + (tab_index - 1) * (tab_w + gap), tab_y },
+        })
     end
 
+    -- Row builders. Each returns { h = height, build = function(y) end }.
+    local card_pad = scale(12)
+    local function addTexts(y, title_text, subtitle, max_w)
+        local label = TextWidget:new{
+            text = fitText(title_text, max_w, 13), face = Font:getFace("cfont", scale(13)), bold = true,
+            fgcolor = YT.fg, max_width = max_w, padding = 0,
+        }
+        label.overlap_offset = { margin + card_pad, y + scale(8) }
+        table.insert(content, label)
+        if subtitle and subtitle ~= "" then
+            local sub = TextWidget:new{
+                text = fitText(subtitle, max_w, 10), face = Font:getFace("smallinfofont", scale(10)),
+                fgcolor = YT.sub, max_width = max_w, padding = 0,
+            }
+            sub.overlap_offset = { margin + card_pad, y + scale(8) + label:getSize().h + scale(2) }
+            table.insert(content, sub)
+        end
+    end
+    local function card(y, h)
+        table.insert(content, Btn:new{
+            text = "", width = inner_w, height = h, background = YT.chip, radius = scale(14),
+            passive = true,
+            overlap_offset = { margin, y },
+        })
+    end
+    local function toggleRow(title_text, subtitle, value, on_toggle)
+        local h = scale(60)
+        return { h = h, build = function(y)
+            card(y, h)
+            local sw = scale(64)
+            addTexts(y, title_text, subtitle, inner_w - card_pad * 2 - sw - scale(8))
+            local pill_h = scale(30)
+            table.insert(content, Btn:new{
+                text = value and _("On") or _("Off"), width = sw, height = pill_h, font_size = 11, radius = pill_h,
+                background = value and YT.chip_on or YT.bg,
+                foreground = value and YT.chip_on_fg or YT.sub,
+                callback = on_toggle,
+                overlap_offset = { margin + inner_w - card_pad - sw, y + math.floor((h - pill_h) / 2) },
+            })
+        end }
+    end
+    local function actionRow(title_text, subtitle, value, on_tap)
+        local h = scale(60)
+        return { h = h, build = function(y)
+            card(y, h)
+            local vw = scale(84)
+            addTexts(y, title_text, subtitle, inner_w - card_pad * 2 - vw - scale(8))
+            local pill_h = scale(30)
+            table.insert(content, Btn:new{
+                text = value, width = vw, height = pill_h, font_size = 11, radius = pill_h,
+                background = YT.bg, foreground = YT.fg,
+                callback = on_tap,
+                overlap_offset = { margin + inner_w - card_pad - vw, y + math.floor((h - pill_h) / 2) },
+            })
+        end }
+    end
+    local function choiceRow(title_text, subtitle, options, current, on_pick)
+        local h = scale(92)
+        return { h = h, build = function(y)
+            card(y, h)
+            addTexts(y, title_text, subtitle, inner_w - card_pad * 2)
+            local pick_gap = scale(6)
+            local count = #options
+            local pill_w = math.floor((inner_w - card_pad * 2 - pick_gap * (count - 1)) / count)
+            local pill_h = scale(32)
+            for option_index, option in ipairs(options) do
+                local active = option.value == current
+                table.insert(content, Btn:new{
+                    text = option.label, width = pill_w, height = pill_h, font_size = 11, radius = pill_h,
+                    background = active and YT.chip_on or YT.bg,
+                    foreground = active and YT.chip_on_fg or YT.fg,
+                    callback = function() on_pick(option.value) end,
+                    overlap_offset = { margin + card_pad + (option_index - 1) * (pill_w + pick_gap),
+                        y + h - pill_h - scale(10) },
+                })
+            end
+        end }
+    end
+    local function percentOptions(list)
+        local options = {}
+        for index, value in ipairs(list) do options[index] = { label = string.format("%d%%", value), value = value } end
+        return options
+    end
+
+    local rows = {}
+    if tab == "play" then
+        local live_w, live_h = YouTube.frameSize(settings.stream_percent)
+        rows = {
+            toggleRow(_("Live streaming"), _("Play while downloading, no waiting"), settings.stream,
+                function() set("stream", not settings.stream) end),
+            choiceRow(_("Live size"),
+                string.format(_("%d×%d px · also changeable while playing"), live_w, live_h),
+                percentOptions(YouTube.STREAM_PERCENTS), settings.stream_percent,
+                function(value) set("stream_percent", value) end),
+            choiceRow(_("Frame rate"), _("Live playback is capped to keep up"),
+                (function()
+                    local options = {}
+                    for index, value in ipairs(YouTube.FRAME_RATES) do
+                        options[index] = { label = string.format("%g", value), value = value }
+                    end
+                    return options
+                end)(), settings.fps, function(value) set("fps", value) end),
+            actionRow(_("Video start after audio"), _("Delays the picture, in seconds"),
+                string.format("%g s", settings.audio_video_delay or 0),
+                function() self:editAudioVideoDelay(instance, context) end),
+            choiceRow(_("Maximum length"), _("Longer videos need more time"),
+                (function()
+                    local options = {}
+                    for index, value in ipairs(YouTube.DURATIONS) do
+                        options[index] = { label = YouTube.durationLabel(value), value = value }
+                    end
+                    return options
+                end)(), settings.max_duration, function(value) set("max_duration", value) end),
+        }
+    elseif tab == "picture" then
+        rows = {
+            choiceRow(_("Dithering"),
+                settings.dither == "contrast" and _("Stronger mid-tone contrast")
+                    or (settings.dither == "bright" and _("Lifted shadows for dark videos")
+                        or _("Bayer matrix, like the Snake player")),
+                { { label = "Bayer", value = "bayer" }, { label = _("Contrast"), value = "contrast" },
+                  { label = _("Bright"), value = "bright" } },
+                settings.dither, function(value) set("dither", value) end),
+            toggleRow(_("Color playback"), _("Five-color output for color E-Ink"), settings.color_mode,
+                function() set("color_mode", not settings.color_mode) end),
+        }
+        if settings.color_mode then
+            rows[#rows + 1] = toggleRow(_("Color dithering"), _("Mixes the five palette colors"),
+                settings.color_dither, function() set("color_dither", not settings.color_dither) end)
+        end
+        rows[#rows + 1] = choiceRow(_("Saved video size"),
+            _("Frame size of downloaded videos: ") .. YouTube.resolutionLabel(settings.resolution_percent),
+            percentOptions(YouTube.RESOLUTIONS), settings.resolution_percent,
+            function(value) set("resolution_percent", value) end)
+        rows[#rows + 1] = choiceRow(_("Source quality"), _("yt-dlp downloads at most this height"),
+            { { label = "360p", value = 360 }, { label = "480p", value = 480 }, { label = "720p", value = 720 } },
+            settings.max_height, function(value) set("max_height", value) end)
+    elseif tab == "storage" then
+        rows = {
+            toggleRow(_("Keep a copy while streaming"), _("Saves to the library; off uses less storage"),
+                settings.stream_save, function() set("stream_save", not settings.stream_save) end),
+            actionRow(_("Output folder"), self:_outputDirectory(), _("Edit"), function()
+                self:editToolPath(instance, context, "output_dir", _("Output folder"),
+                    _("Choose the folder for .bwr and .wav files"))
+            end),
+        }
+    else
+        rows = {
+            actionRow("yt-dlp", tools.ytdlp or _("Not found. Tap to choose the file."),
+                tools.ytdlp and _("Found") or _("Missing"), function()
+                    self:editToolPath(instance, context, "ytdlp_path", _("yt-dlp path"),
+                        _("Choose the yt-dlp executable"))
+                end),
+            actionRow("ffmpeg", tools.ffmpeg or _("Not found. Tap to choose the file."),
+                tools.ffmpeg and _("Found") or _("Missing"), function()
+                    self:editToolPath(instance, context, "ffmpeg_path", _("ffmpeg path"),
+                        _("Choose the ffmpeg executable"))
+                end),
+            actionRow(_("Detect tools again"), _("Searches the AppDock tools folder"), _("Run"),
+                function() self:redetect(instance, context) end),
+        }
+    end
+
+    -- Paging: as many cards per page as fit.
+    local top = tab_y + tab_h + gap
+    local pager_h = scale(30)
+    local footer_y = height - pager_h - scale(4)
+    local hint_h = tab == "tools" and scale(44) or 0
+    local available = footer_y - top - hint_h
+    local pages, page, used = {}, {}, 0
+    for loop_index, row in ipairs(rows) do
+        if #page > 0 and used + row.h > available then
+            pages[#pages + 1] = page
+            page, used = {}, 0
+        end
+        page[#page + 1] = row
+        used = used + row.h + gap
+    end
+    if #page > 0 then pages[#pages + 1] = page end
+    local total_pages = math.max(1, #pages)
+    state.settings_page = clamp(state.settings_page or 1, 1, total_pages)
+    local y = top
+    for loop_index, row in ipairs(pages[state.settings_page] or {}) do
+        row.build(y)
+        y = y + row.h + gap
+    end
+    if tab == "tools" then
+        local hint = TextWidget:new{
+            text = _("If setup cannot fetch the tools, add yt-dlp and ffmpeg to the AppDock tools folder. AppDock does not bundle them."),
+            face = Font:getFace("smallinfofont", scale(9)), fgcolor = YT.sub,
+            max_width = inner_w, padding = 0,
+        }
+        hint.overlap_offset = { margin, y + scale(2) }
+        table.insert(content, hint)
+    end
     if total_pages > 1 then
-        local pager = listPager(width - 2 * margin, pager_height, state.tools_page, total_pages,
-            function()
-                state.tools_page = math.max(1, state.tools_page - 1)
-                context.requestRebuild("ui")
-            end,
-            function()
-                state.tools_page = math.min(total_pages, state.tools_page + 1)
-                context.requestRebuild("ui")
-            end)
+        local pager = ytPager(inner_w, pager_h, state.settings_page, total_pages,
+            function() state.settings_page = math.max(1, state.settings_page - 1); rebuild() end,
+            function() state.settings_page = math.min(total_pages, state.settings_page + 1); rebuild() end)
         for loop_index, widget in ipairs(pager) do
             widget.overlap_offset = { margin + widget.overlap_offset[1], footer_y + widget.overlap_offset[2] }
             table.insert(content, widget)
         end
     end
-
-    local detect = Pill:new{
-        text = _("Detect tools again"),
-        width = scale(150),
-        height = scale(32),
-        background = Blitbuffer.COLOR_GRAY_8,
-        callback = function() self:redetect(instance, context) end,
-        overlap_offset = { margin, height - note_height },
-    }
-    table.insert(content, detect)
-
-    local hint = TextWidget:new{
-        text = _("If setup cannot fetch the tools, add yt-dlp and ffmpeg to the AppDock tools folder or choose them with the file chooser. AppDock does not bundle them."),
-        face = Font:getFace("smallinfofont", scale(9)),
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-        max_width = width - 2 * margin,
-        padding = 0,
-    }
-    hint.overlap_offset = { margin, height - note_height + scale(36) }
-    table.insert(content, hint)
     return content
 end
 
@@ -4042,6 +4816,7 @@ YouTube._test = {
     parseProgress = YouTube.parseProgress,
     parseVideoId = YouTube.parseVideoId,
     buildDownloadCommand = YouTube.buildDownloadCommand,
+    buildStreamCommand = YouTube.buildStreamCommand,
     describeDownloadFailure = YouTube.describeDownloadFailure,
     setProgressBarPercent = setProgressBarPercent,
     setProgressBarPulse = setProgressBarPulse,

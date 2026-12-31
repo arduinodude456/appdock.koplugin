@@ -8,7 +8,21 @@ local function coordinate(value, minimum, maximum)
     return string.format("%.4f", number)
 end
 
+local fetchBlocking
+
+-- Inside an Async coroutine the request runs in a subprocess (UI stays alive);
+-- otherwise it is the original blocking call.
 function Weather.fetch(latitude, longitude)
+    local Async = require("appdock_async")
+    if Async.active() then
+        local completed, result, err = Async.await(function() return fetchBlocking(latitude, longitude) end, { timeout = 30 })
+        if not completed then return nil, "Weather request was cancelled or timed out." end
+        return result, err
+    end
+    return fetchBlocking(latitude, longitude)
+end
+
+fetchBlocking = function(latitude, longitude)
     latitude = coordinate(latitude, -90, 90)
     longitude = coordinate(longitude, -180, 180)
     if not latitude or not longitude then return nil, "Enter a valid latitude and longitude." end

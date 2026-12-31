@@ -37,6 +37,9 @@ local Geom = require("ui/geometry")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local Dither = require("appdock_dither")
+local ok_time, time = pcall(require, "ui/time")
+local ok_smooth, Smooth = pcall(require, "appdock_smooth")
+local ok_low, LowPower = pcall(require, "appdock_lowpower")
 
 local ok_logger, logger = pcall(require, "logger")
 if not ok_logger then logger = { warn = function() end } end
@@ -170,6 +173,35 @@ function Anim.drawPush(dst, old, new, rect, direction, t)
     Anim.blit(dst, new, new_x, new_y, rect)
 end
 
+-- Cross-fade of two snapshots that cover `rect`: t = 0 shows `old`, t = 1 shows `new`.
+-- E-Ink only has the eight fast colors, so the fade is an interleaved dissolve: horizontal
+-- bands of 2 px take over from `old` in a spread-out order (bit-reversed), which the eye
+-- blends into a smooth fade at the panel's resolution. Only whole-band blits (C), no
+-- per-pixel work, and independent of the screen rotation.
+local BAND = 2
+local DISSOLVE_RANK = { [0] = 0, 4, 2, 6, 1, 5, 3, 7 }   -- rank of band (index % 8)
+function Anim.drawDissolve(dst, old, new, rect, t)
+    local level = math.floor(clamp01(t) * 8 + .5)
+    if level <= 0 then return Anim.blit(dst, old, old.x, old.y, rect) end
+    if level >= 8 then return Anim.blit(dst, new, new.x, new.y, rect) end
+    Anim.blit(dst, old, old.x, old.y, rect)
+    local bb = new.bb
+    local y0, y1 = math.max(new.y, rect.y), math.min(new.y + new.h, rect.y + rect.h)
+    local x0, x1 = math.max(new.x, rect.x), math.min(new.x + new.w, rect.x + rect.w)
+    if x1 <= x0 or y1 <= y0 then return false end
+    local width = x1 - x0
+    local y = y0
+    while y < y1 do
+        local band_index = math.floor((y - new.y) / BAND)
+        local rows = math.min(BAND - ((y - new.y) % BAND), y1 - y)
+        if DISSOLVE_RANK[band_index % 8] < level then
+            dst:blitFrom(bb, x0, y, x0 - new.x, y - new.y, width, rows)
+        end
+        y = y + rows
+    end
+    return true
+end
+
 -- A sprite (snapshot of a sheet, shade or card) moves over a static base.
 -- (x, y) is where the sprite's top-left corner is drawn.
 function Anim.drawSprite(dst, base, sprite, rect, x, y)
@@ -199,6 +231,7 @@ opts:
   after    function(): optional callback after the overlay is closed
   close_refresh false: close the overlay without enqueueing another refresh
   cleanup  function(): free snapshots; runs once, after done
+  region_at function(progress, frame) -> {x,y,w,h}: refresh only what changed in that frame
   frames, interval, ease: optional
 Returns true when the animation started. When it could not start `done` and
 `cleanup` have already run, so callers never need an extra fallback branch.
@@ -214,11 +247,17 @@ function Anim.run(opts)
 
     local frames = math.max(2, math.floor(opts.frames or Anim.frames))
     local interval = tonumber(opts.interval) or Anim.interval
+    -- Schwache Geraete (Clara Colour): weniger Frames, laengerer Takt, und
+    -- bei langsamen Frames werden Frames uebersprungen statt zu strecken.
+    local low_power = ok_low and LowPower and LowPower.active(opts.appdock) or false
+    if low_power then frames, interval = LowPower.adjust(frames, interval, opts.appdock) end
     local ease = opts.ease or Anim.easeInOut
     -- Let the first show paint the first moved frame instead of painting a
     -- static t=0 frame and then repainting it again when the timer starts.
     local progress, frame, finished = ease(1 / frames), 1, false
     local overlay, tick, finish
+    local gc_held = false
+    local tick_started = nil
 
     local started = pcall(function()
         overlay = Overlay:new{ rect = rect }
@@ -229,10 +268,26 @@ function Anim.run(opts)
     end)
     if not started then return bail() end
 
+    -- Optional per-frame refresh region (default: the whole animated region).
+    local function frameRegion(p, f)
+        if opts.region_at then
+            local ok_region, r = pcall(opts.region_at, p, f)
+            if ok_region and r then
+                local clamped = clampRect(r, Screen:getWidth(), Screen:getHeight())
+                if clamped then return Geom:new{ x = clamped.x, y = clamped.y, w = clamped.w, h = clamped.h } end
+            end
+        end
+        return overlay.dimen
+    end
+
     finish = function()
         if finished then return end
         finished = true
         Anim._busy = false
+        if gc_held then
+            gc_held = false
+            if ok_smooth and Smooth then pcall(Smooth.releaseGC) end
+        end
         UIManager:unschedule(tick)
         UIManager:unschedule(finish)
         if opts.done then
@@ -259,16 +314,32 @@ function Anim.run(opts)
 
     tick = function()
         if finished then return end
+        -- Constant frame cadence: the wait before the next frame is the
+        -- interval minus what this frame's drawing and refresh already took,
+        -- so slow frames do not stretch the animation and fast ones do not
+        -- bunch up.
+        tick_started = ok_time and time.now() or nil
         frame = frame + 1
+        if low_power and Anim._last_spent and Anim._last_spent > interval * 1.6 and frame < frames - 1 then
+            frame = frame + 1 -- letzter Frame war zu langsam: einen ueberspringen
+        end
         progress = ease(frame / frames)
         local ok = pcall(function()
-            UIManager:setDirty(overlay, "fast", overlay.dimen)
+            UIManager:setDirty(overlay, "fast", frameRegion(progress, frame))
             if UIManager.forceRePaint then UIManager:forceRePaint() end
         end)
         if not ok or frame >= frames then
             finish()
         else
-            UIManager:scheduleIn(interval, tick)
+            local wait = interval
+            if tick_started then
+                local spent_ok, spent = pcall(function() return time.to_s(time.since(tick_started)) end)
+                if spent_ok and type(spent) == "number" then
+                    Anim._last_spent = spent
+                    wait = math.max(0.004, interval - spent)
+                end
+            end
+            UIManager:scheduleIn(wait, tick)
         end
     end
 
@@ -289,15 +360,19 @@ function Anim.run(opts)
         Anim._busy = false
         return bail()
     end
+    -- No garbage collection while frames are drawn: a collector step in the
+    -- middle of a slide is exactly what shows up as a stutter.
+    if ok_smooth and Smooth and pcall(Smooth.holdGC) then gc_held = true end
     local first_painted = false
     if type(UIManager.widgetRepaint) == "function" then
         first_painted = pcall(UIManager.widgetRepaint, UIManager, overlay, rect.x, rect.y)
     end
+    local first_region = frameRegion(progress, 1)
     if first_painted then
-        pcall(UIManager.setDirty, UIManager, nil, "fast", rect)
+        pcall(UIManager.setDirty, UIManager, nil, "fast", first_region)
         if UIManager.forceRePaint then UIManager:forceRePaint() end
     else
-        pcall(UIManager.setDirty, UIManager, overlay, "fast", rect)
+        pcall(UIManager.setDirty, UIManager, overlay, "fast", first_region)
         if UIManager.forceRePaint then UIManager:forceRePaint() end
     end
     -- Safety net: whatever happens, the overlay never stays on screen.

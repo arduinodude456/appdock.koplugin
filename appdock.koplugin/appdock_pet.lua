@@ -135,9 +135,16 @@ function Pet.normalize(stored)
         end
     end
     local name = type(stored.name) == "string" and stored.name:gsub("[%c]", ""):sub(1, 16) or ""
+    -- One-time switch to "on by default" (owl) for pets saved before it.
+    local enabled, species = stored.enabled == true, stored.species
+    if stored.default_on ~= true then
+        enabled = true
+        if (tonumber(stored.adopted) or 0) == 0 then species = "owl" end
+    end
     return {
-        enabled = stored.enabled == true,
-        species = validSpecies(stored.species),
+        default_on = true,
+        enabled = enabled,
+        species = validSpecies(species),
         name = name,
         place = validPlace(stored.place),
         adopted = math.max(0, math.floor(tonumber(stored.adopted) or 0)),
@@ -609,29 +616,41 @@ local PetWidget = InputContainer:extend{
 }
 
 function PetWidget:init()
-    self.dimen = Geom:new{ w = self.size, h = self.size }
-    self.ges_events = { TapPet = { GestureRange:new{ ges = "tap", range = self.dimen } } }
+    -- x/y start at 0: a Geom without x/y makes GestureRange:match() raise an
+    -- error when a tap arrives before the first paint (this crashed the home).
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.size, h = self.size }
+    self.ges_events = {
+        TapPet = { GestureRange:new{ ges = "tap", range = function() return self.dimen end } },
+    }
 end
 
 function PetWidget:getSize() return self.dimen end
 
 function PetWidget:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
-    local range = self.ges_events.TapPet[1].range
-    range.x, range.y, range.w, range.h = x, y, self.size, self.size
-    local ok, status = pcall(Pet.status, self.appdock)
-    if not ok then return end
-    pcall(Pet.paintSprite, bb, x, y, self.size, Pet.config(self.appdock).species, status.mood, status.stage)
+    pcall(function()
+        local status = Pet.status(self.appdock)
+        Pet.paintSprite(bb, x, y, self.size, Pet.config(self.appdock).species, status.mood, status.stage)
+    end)
 end
 
 function PetWidget:onTapPet()
-    if self.on_tap then self.on_tap() else Pet.showStatus(self.appdock) end
+    pcall(function()
+        if self.on_tap then self.on_tap() else Pet.showStatus(self.appdock) end
+    end)
     return true
 end
 
 --- A tappable pet of `size` pixels. Tapping opens the status card.
 function Pet.widget(appdock, size, on_tap)
     return PetWidget:new{ appdock = appdock, size = size, on_tap = on_tap }
+end
+
+--- Like Pet.widget, but never raises: returns nil when the widget cannot be built.
+function Pet.safeWidget(appdock, size, on_tap)
+    local ok, widget = pcall(Pet.widget, appdock, size, on_tap)
+    if ok and widget then return widget end
+    return nil
 end
 
 function Pet.showStatus(appdock)

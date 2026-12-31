@@ -30,12 +30,14 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
 
 local Screen = Device.screen
+local ffi_time = require("ui/time")
 
 local QuickSettings = InputContainer:extend{
     appdock = nil,
     home = nil,
     dimen = nil,
     covers_fullscreen = false,
+    dithered = false, -- dithered in software, no EPDC dithering needed
     sheet_height = nil,
 }
 
@@ -89,6 +91,13 @@ local function scale(value)
     return Screen:scaleBySize(value)
 end
 
+-- Two-language helper for the new control-center strings.
+local function T(en, de)
+    local ok, lang = pcall(function() return G_reader_settings:readSetting("language") end)
+    if ok and type(lang) == "string" and lang:sub(1, 2) == "de" then return de end
+    return _(en)
+end
+
 local function color(r, g, b, grayscale)
     if Screen:isColorEnabled() then
         return Blitbuffer.ColorRGB32(r, g, b, 0xFF)
@@ -98,7 +107,15 @@ end
 
 local Glass = require("appdock_glass")
 local Rotation = require("appdock_rotation")
-local GC = Glass.COLORS
+-- The shade is refreshed with the fast waveform, which only renders the eight
+-- pure colors: everything in it is dithered in software.
+local Dither = require("appdock_dither")
+local function dither(bb, x, y, w, h)
+    if w > 0 and h > 0 then pcall(Dither.apply, bb, { x = x, y = y, w = w, h = h }) end
+end
+local FRAME_S = 0.06 -- minimum distance between two motion refreshes
+local GC = {}
+for key, value in pairs(Glass.COLORS) do GC[key] = value end
 
 local function solid(c) return Glass.solid(c) end
 
@@ -118,7 +135,35 @@ local PALETTE = {
     track = solid(Glass.rgba(78, 90, 130, 255, Blitbuffer.COLOR_GRAY_6)),
 }
 
-local function applyTheme() end
+-- Colours follow the active AppDock theme (and night mode).
+local function rgbOf(hex)
+    local r, g, b = tostring(hex or ""):match("#?(%x%x)(%x%x)(%x%x)")
+    return tonumber(r or "0", 16), tonumber(g or "0", 16), tonumber(b or "0", 16)
+end
+local function tc(hex, gray)
+    local r, g, b = rgbOf(hex)
+    return Glass.rgba(r, g, b, 255, gray)
+end
+local function applyTheme(appdock)
+    local ok, P = pcall(Theme.getPalette, appdock)
+    if not ok or type(P) ~= "table" or type(P.hex) ~= "table" then return end
+    local H = P.hex
+    GC.sheet = tc(H.surface or H.background, P.surface)
+    GC.glass = tc(H.surface_variant, P.surface_variant)
+    GC.glass_hi = tc(H.surface_variant, P.surface_variant)
+    GC.active = tc(H.primary, P.primary)
+    GC.on_active = tc(H.on_primary, P.on_primary)
+    GC.white = tc(H.on_surface, P.on_surface)
+    GC.on_variant = tc(H.on_variant, P.on_variant)
+    GC.white_soft = tc(H.outline, P.outline)
+    GC.sub_inactive = tc(H.on_surface, P.on_surface)
+    GC.sub_active = tc(H.on_primary, P.on_primary)
+    GC.fill = tc(H.primary, P.primary)
+    GC.slider_icon = tc(H.on_primary, P.on_primary)
+    GC.battery_in = tc(H.surface or H.background, P.surface)
+    GC.pager = tc(H.outline, P.outline)
+    GC.outline = tc(H.outline, P.outline)
+end
 
 local function emptySizedWidget(width, height)
     return CenterContainer:new{
@@ -227,7 +272,7 @@ function QuickTile:init()
         local d = self.circle_diameter or scale(52)
         local k = d / 117
         local function P(v) return math.max(1, math.floor(v * k + .5)) end
-        local fg = self.active and GC.on_active or GC.white
+        local fg = self.active and GC.on_active or (GC.on_variant or GC.white)
         local icon_size = math.floor(d * .47)
         local icon_widget = Glass.hasIcon(self.icon_kind) and Glass.Icon:new{ kind = self.icon_kind, size = icon_size, color = fg }
             or DAppLogo:new{ kind = self.icon_kind, size = icon_size, ink = solid(fg) }
@@ -475,11 +520,35 @@ function QuickTile:paintTo(bb, x, y)
     return InputContainer.paintTo(self, bb, x, y)
 end
 
+-- Press feedback: the tile dims for a moment before the action runs. Drawn
+-- straight into the screen buffer (no repaint of the whole sheet), so it
+-- costs one small fast refresh.
 function QuickTile:onTapQuickTile()
-    if self.callback then
-        UIManager:setDirty(self, "fast")
-        self.callback()
+    if not self.callback then return true end
+    if self._pressing then return true end
+    local x, y = self.dimen.x, self.dimen.y
+    local w, h = self.dimen.w, self.dimen.h
+    local animate = x and y and Screen.bb and not (self.appdock and self.appdock.settings and self.appdock.settings.animations == false)
+        and not (self.appdock and self.appdock.settings and self.appdock.settings.power_saving == true)
+    if animate then
+        local radius = self.kind == "circle" and math.floor(math.min(w, h) / 2) or math.floor(h / 2)
+        if self.kind ~= "circle" and self.kind ~= "wide" then radius = math.floor(math.min(w, h) * .3) end
+        local ok = pcall(function()
+            Glass.drawShape(Screen.bb, x, y, w, h, radius, Glass.rgba(0, 0, 0, 90, Blitbuffer.COLOR_GRAY_6))
+            dither(Screen.bb, x, y, w, h)
+        end)
+        if ok then
+            self._pressing = true
+            UIManager:setDirty(nil, "fast", Geom:new{ x = x, y = y, w = w, h = h })
+            UIManager:scheduleIn(0.07, function()
+                self._pressing = false
+                if self.callback then self.callback() end
+            end)
+            return true
+        end
     end
+    UIManager:setDirty(self, "fast")
+    self.callback()
     return true
 end
 
@@ -711,7 +780,9 @@ function BrightnessSlider:build()
         -- light fill with a straight right edge, like Android's slider
         entries[#entries + 1] = { widget = Glass.Shape:new{ width = w, height = h, radius = math.floor(h / 2), color = GC.fill, clip_w = fill_width }, x = 0, y = 0 }
     end
-    entries[#entries + 1] = { widget = Glass.Icon:new{ kind = self.icon_kind or "sun", size = icon_size, color = GC.slider_icon }, x = P(80) - math.floor(icon_size / 2), y = math.floor((h - icon_size) / 2) }
+    local icon_entry = { widget = Glass.Icon:new{ kind = self.icon_kind or "sun", size = icon_size, color = GC.slider_icon }, x = P(80) - math.floor(icon_size / 2), y = math.floor((h - icon_size) / 2) }
+    entries[#entries + 1] = icon_entry
+    self._icon_entry, self._fill_width = icon_entry, fill_width
     if self.show_corner then
         entries[#entries + 1] = { widget = Glass.Icon:new{ kind = "corner", size = P(13), color = GC.white_soft }, x = w - P(31), y = h - P(32) }
     end
@@ -725,12 +796,37 @@ end
 
 function BrightnessSlider:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
+    -- Static base of the sheet is rendered without sliders (see _sliderBase).
+    if self.sheet and self.sheet._hide_sliders then return end
     local gestures = { "TapBrightness", "PanBrightness", "PanReleaseBrightness" }
     for _, name in ipairs(gestures) do
         local range = self.ges_events[name][1].range
         range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h
     end
-    return InputContainer.paintTo(self, bb, x, y)
+    local g = self._grow or 0
+    if g > 0 and self._icon_entry then
+        local ok = pcall(function()
+            local w, h = self.dimen.w, self.dimen.h
+            local gh = h + 2 * g
+            Glass.drawShape(bb, x - g, y - g, w + 2 * g, gh, math.floor(gh / 2), GC.glass)
+            if (self._fill_width or 0) > 0 then
+                Glass.drawShape(bb, x - g, y - g, w + 2 * g, gh, math.floor(gh / 2), GC.fill, self._fill_width + g)
+            end
+            local e = self._icon_entry
+            e.widget:paintTo(bb, x + e.x, y + e.y)
+        end)
+        if ok then
+            dither(bb, x - g, y - g, self.dimen.w + 2 * g, self.dimen.h + 2 * g)
+            return
+        end
+    end
+    InputContainer.paintTo(self, bb, x, y)
+    dither(bb, x, y, self.dimen.w, self.dimen.h)
+end
+
+function BrightnessSlider:_grownDimen()
+    local g = (self._grow or 0) > 0 and self._grow or self._last_grow or 0
+    return Geom:new{ x = (self.dimen.x or 0) - g, y = (self.dimen.y or 0) - g, w = self.dimen.w + 2 * g, h = self.dimen.h + 2 * g }
 end
 
 function BrightnessSlider:_setFromGesture(arg, ges_ev)
@@ -745,18 +841,31 @@ function BrightnessSlider:_setFromGesture(arg, ges_ev)
 end
 
 BrightnessSlider.onTapBrightness = BrightnessSlider._setFromGesture
-BrightnessSlider.onPanBrightness = BrightnessSlider._setFromGesture
-BrightnessSlider.onPanReleaseBrightness = BrightnessSlider._setFromGesture
+function BrightnessSlider:onPanBrightness(arg, ges_ev)
+    self._grow = scale(7)
+    self._last_grow = self._grow
+    return self:_setFromGesture(arg, ges_ev)
+end
+function BrightnessSlider:onPanReleaseBrightness(arg, ges_ev)
+    self._grow = 0
+    local handled = self:_setFromGesture(arg, ges_ev)
+    -- Shrink the grown pill back right away (last patch with the old size).
+    if self.sheet and self.sheet._sliderRefresh then pcall(self.sheet._sliderRefresh, self.sheet, self) end
+    return handled
+end
 
 -- System volume is only offered when the device layer exposes it
 -- (Device:getVolume()/Device:setVolume(0..100)); otherwise the slider is
 -- drawn empty and inert instead of pretending to work.
 local function getVolume()
     local ok, data = pcall(function()
-        if type(Device.getVolume) ~= "function" or type(Device.setVolume) ~= "function" then return nil end
-        local current = tonumber(Device:getVolume())
-        if not current then return nil end
-        return { min = 0, max = 100, current = math.max(0, math.min(100, current)) }
+        if type(Device.getVolume) == "function" and type(Device.setVolume) == "function" then
+            local current = tonumber(Device:getVolume())
+            if current then return { min = 0, max = 100, current = math.max(0, math.min(100, current)) } end
+        end
+        -- Kobo has no Device volume API: use AppDock's own volume control.
+        local Volume = require("appdock_volume")
+        return { min = 0, max = 100, current = Volume.get() }
     end)
     if ok and data then return data end
     return nil
@@ -773,7 +882,8 @@ end
 
 function QuickSettings:show(args)
     local shade = QuickSettings:new(args)
-    UIManager:show(shade)
+    -- Mit eigenem Mini-Refresh: sonst loest KOReader vor der Animation einen Vollbild-Refresh aus.
+    UIManager:show(shade, "fast", Geom:new{ x = 0, y = 0, w = 1, h = 1 })
 end
 
 function QuickSettings:init()
@@ -792,11 +902,195 @@ function QuickSettings:init()
             GestureRange:new{ ges = "tap", range = self.dimen },
         },
     }
-    if not self.appdock:isSimpleModeEnabled("quick_settings") then
-        self.ges_events.RevealRecentApps = {
-            GestureRange:new{ ges = "swipe", direction = "north", range = function() return bottomSwipeRange(self.dimen) end },
-        }
+    -- Dragging: while a finger is down the whole screen belongs to the drag,
+    -- otherwise the footer and the area below the sheet are the grab zone.
+    local function drag_range() return self:_dragRange() end
+    self.ges_events.PanShade = { GestureRange:new{ ges = "pan", range = drag_range } }
+    self.ges_events.PanReleaseShade = { GestureRange:new{ ges = "pan_release", range = drag_range } }
+    self.ges_events.SwipeShade = { GestureRange:new{ ges = "swipe", range = drag_range } }
+    self.cards_p = 0
+    if self.drag_start_y then
+        -- opened by pulling down from the top edge: follow the finger from here
+        self.dragging = true
+        self.grab_y = self.drag_start_y
+        self.grab_off = -self.panel_h
+        self.offset_y = -self.panel_h
+        self.drag_start_y = nil
+    else
+        self.offset_y = -self.panel_h
     end
+end
+
+function QuickSettings:_dragRange()
+    if self.dragging then return Geom:new{ x = 0, y = 0, w = self.dimen.w, h = self.dimen.h } end
+    local top = math.max(0, (self.offset_y or 0) + (self.footer_top or 0))
+    return Geom:new{ x = 0, y = top, w = self.dimen.w, h = math.max(1, self.dimen.h - top) }
+end
+
+function QuickSettings:_regionH(offset)
+    return math.min(self.dimen.h, math.max(1, (self.panel_h or 0) + offset + scale(6)))
+end
+
+-- Frames are never queued faster than they are drawn: a new refresh is only
+-- requested after the previous one was painted (self._pending), and all moves
+-- in between are merged into one region (self._acc_h).
+function QuickSettings:_flush()
+    if self._pending or not self._acc_h or self._closed_out then return end
+    if self._last_flush then
+        local wait = FRAME_S - ffi_time.to_s(ffi_time.since(self._last_flush))
+        if wait > 0.005 then
+            if not self._flush_later then
+                self._flush_later = true
+                UIManager:scheduleIn(wait, function()
+                    self._flush_later = false
+                    self:_flush()
+                end)
+            end
+            return
+        end
+    end
+    self._last_flush = ffi_time.now()
+    self._pending = true
+    self._flush_h = math.max(self._flush_h or 0, self._acc_h)
+    local region = Geom:new{ x = 0, y = 0, w = self.dimen.w, h = self._flush_h }
+    self._acc_h = nil
+    if self._bg then
+        UIManager:setDirty(self, "fast", region)
+    else
+        UIManager:setDirty("all", "fast", region)
+    end
+end
+
+function QuickSettings:_setOffset(value)
+    local old = self.offset_y or -self.panel_h
+    self.offset_y = value
+    self._acc_h = math.max(self._acc_h or 0, self:_regionH(math.max(old, value)))
+    self:_flush()
+end
+
+function QuickSettings:_applyCards()
+    local p = self.cards_p or 0
+    local e = 1 - (1 - p) * (1 - p)
+    self.cards_dx = -math.floor((self.cards_extent or 0) * (1 - e))
+end
+
+function QuickSettings:_setCards(p)
+    self.cards_p = p
+    self:_applyCards()
+    local r = self.cards_rect
+    if r then
+        self._acc_h = math.max(self._acc_h or 0, math.min(self.dimen.h, r.y + r.h + scale(6)))
+        self:_flush()
+    end
+end
+
+-- Time based tween (frames are skipped on slow e-ink refreshes, so the
+-- motion always takes the same wall-clock time).
+function QuickSettings:_tween(from, to, duration, apply, done)
+    local token = {}
+    self._anim = token
+    local t0 = ffi_time.now()
+    local function step()
+        if self._anim ~= token then return end
+        local p = math.min(1, ffi_time.to_s(ffi_time.since(t0)) / duration)
+        local e = 1 - (1 - p) * (1 - p)
+        apply(from + (to - from) * e, p)
+        if p >= 1 then
+            local tries = 0
+            local function finish()
+                if self._anim ~= token then return end
+                tries = tries + 1
+                if self._pending and tries < 40 then UIManager:scheduleIn(0.03, finish); return end
+                self._anim = nil
+                -- one settled frame with live widgets so tap areas are exact
+                if not self._closing and (self.offset_y or 0) + (self.panel_h or 0) > 0 then
+                    self._acc_h = self:_regionH(self.offset_y or 0)
+                    self:_flush()
+                end
+                -- prepare the motion cache while idle, so the next drag starts at once
+                if not self._closing then
+                    UIManager:scheduleIn(0.3, function()
+                        if not (self._closed_out or self._closing or self.dragging or self._anim) and Screen.bb then
+                            self:_buildSheetCache(Screen.bb:getType())
+                        end
+                    end)
+                end
+                if done then done() end
+            end
+            finish()
+        else
+            UIManager:scheduleIn(0.02, step)
+        end
+    end
+    step()
+end
+
+function QuickSettings:_animateTo(target, done)
+    local from = self.offset_y or -self.panel_h
+    if from == target then if done then done() end return end
+    local duration = math.max(.12, .22 * math.abs(target - from) / math.max(1, self.panel_h))
+    self:_tween(from, target, duration, function(value, p)
+        self:_setOffset(p >= 1 and target or math.floor(value + .5))
+    end, done)
+end
+
+function QuickSettings:_slideCards()
+    if self._closing or self.dragging then return end
+    if not self.cards_widget_present then
+        -- nothing to show
+    end
+    self:_tween(0, 1, .28, function(value, p) self:_setCards(p >= 1 and 1 or value) end)
+end
+
+function QuickSettings:_finishDrag(open)
+    self.dragging = false
+    if open then
+        self:_animateTo(0, function() self:_slideCards() end)
+    else
+        self._closing = true
+        self:_animateTo(-self.panel_h, function() UIManager:close(self) end)
+    end
+end
+
+function QuickSettings:onPanShade(_args, ges)
+    if self._closing or not ges or not ges.pos then return false end
+    if not self.dragging then
+        self._anim = nil
+        self.dragging = true
+        self.grab_y = ges.pos.y
+        self.grab_off = self.offset_y
+        if (self.cards_p or 0) > 0 then self:_setCards(0) end
+    end
+    local value = self.grab_off + (ges.pos.y - self.grab_y)
+    value = math.max(-self.panel_h, math.min(0, value))
+    self.last_delta = value - (self.offset_y or 0)
+    if value ~= self.offset_y then self:_setOffset(value) end
+    return true
+end
+
+function QuickSettings:onPanReleaseShade()
+    if not self.dragging then return false end
+    local delta = self.last_delta or 0
+    local open
+    if math.abs(delta) > scale(3) then open = delta > 0 else open = self.offset_y > -self.panel_h * .5 end
+    self.last_delta = 0
+    self:_finishDrag(open)
+    return true
+end
+
+function QuickSettings:onSwipeShade(_args, ges)
+    if self._closing or not ges then return false end
+    if ges.direction == "north" then
+        self.dragging = false
+        self:onClose()
+        return true
+    elseif ges.direction == "south" then
+        self.dragging = false
+        self._anim = nil
+        self:_finishDrag(true)
+        return true
+    end
+    return false
 end
 
 function QuickSettings:onBrightnessUp()
@@ -829,40 +1123,120 @@ function QuickSettings:_brightnessState()
     return getBrightness()
 end
 
+-- The sheet rendered once WITHOUT the two sliders. While a slider is dragged
+-- a frame is then only: copy the slider's patch from this base, draw the
+-- slider on top. Before, every frame repainted the whole glass sheet (all
+-- tiles, texts, pills), which is what made the slider lag.
+function QuickSettings:_sliderBase()
+    if self._slider_base then return self._slider_base end
+    if self._slider_base_failed then return nil end
+    local ok, cache = pcall(function()
+        local c = Blitbuffer.new(self.dimen.w, self.panel_h, Screen.bb:getType())
+        c:fill(Blitbuffer.COLOR_WHITE)
+        self._hide_sliders = true
+        local drawn, err = pcall(self._drawSheet, self, c, 0, 0)
+        self._hide_sliders = false
+        if not drawn then c:free(); error(err) end
+        dither(c, 0, 0, self.dimen.w, self.panel_h)
+        return c
+    end)
+    self._hide_sliders = false
+    if ok and cache then self._slider_base = cache else self._slider_base_failed = true end
+    return self._slider_base
+end
+
+-- Slider frame: repaint only the slider's (grown) patch.
+function QuickSettings:_sliderRefresh(slider)
+    local region = slider:_grownDimen()
+    -- the motion cache still shows the old slider position
+    if self._sheet_cache and self._sheet_cache.free then pcall(self._sheet_cache.free, self._sheet_cache) end
+    self._sheet_cache = nil
+    local base = (not self._anim and not self.dragging and (self.offset_y or 0) == 0) and self:_sliderBase() or nil
+    if base and Screen.bb then
+        local ok = pcall(function()
+            local bb = Screen.bb
+            local rx, ry = math.max(0, region.x), math.max(0, region.y)
+            local rw = math.min(self.dimen.w - rx, region.w - (rx - region.x))
+            local rh = math.min(self.panel_h - ry, region.h - (ry - region.y))
+            if rw <= 0 or rh <= 0 then error("empty") end
+            bb:blitFrom(base, rx, ry, rx, ry, rw, rh)
+            slider:paintTo(bb, slider.dimen.x, slider.dimen.y)
+            -- the other slider may overlap the grown patch: repaint it too
+            for _, other in ipairs({ self.slider, self.volume_slider }) do
+                if other and other ~= slider and other.dimen and other.dimen.x then
+                    other:paintTo(bb, other.dimen.x, other.dimen.y)
+                end
+            end
+        end)
+        if ok then
+            UIManager:setDirty(nil, "fast", region)
+            return
+        end
+    end
+    if self._bg then
+        UIManager:setDirty(self, "fast", region)
+    else
+        UIManager:setDirty("all", "fast", region)
+    end
+    if UIManager.forceRePaint then UIManager:forceRePaint() end
+end
+
+-- The visible slider follows the finger at once; the hardware write is
+-- decoupled and only the newest value is applied (at most every 50 ms).
+function QuickSettings:_applyLater(key, fn)
+    self._want = self._want or {}
+    self._sched = self._sched or {}
+    self._want[key] = fn
+    if self._sched[key] then return end
+    self._sched[key] = true
+    UIManager:scheduleIn(0.05, function()
+        self._sched[key] = false
+        local f = self._want[key]
+        self._want[key] = nil
+        if f then pcall(f) end
+    end)
+end
+
 function QuickSettings:setBrightness(intensity)
-    local state = self:_brightnessState()
+    local state = self._br_cache
+    if not state or (self._br_cache_t or 0) < os.time() - 2 then state = self:_brightnessState() end
     if not state then return end
     intensity = math.max(state.min, math.min(state.max, intensity))
     if intensity == state.current then return end
-
-    local ok = pcall(function()
+    state.current = intensity
+    self._br_cache, self._br_cache_t = state, os.time()
+    self.slider:setBrightness(state)
+    self:_sliderRefresh(self.slider)
+    self:_applyLater("brightness", function()
+        local powerd = state.powerd
         if intensity == state.min then
-            state.powerd:toggleFrontlight()
+            local on = (not powerd.isFrontlightOn) or powerd:isFrontlightOn()
+            if on then powerd:toggleFrontlight() end
         else
-            state.powerd:setIntensity(intensity)
+            powerd:setIntensity(intensity)
         end
-        if state.powerd.updateResumeFrontlightState then
-            state.powerd:updateResumeFrontlightState()
-        end
+        if powerd.updateResumeFrontlightState then powerd:updateResumeFrontlightState() end
     end)
-    if not ok then return end
-
-    self.slider:setBrightness(self:_brightnessState())
-    -- Fast updates while panning make the slider feel direct. The final
-    -- regular refresh below keeps all normal KOReader UI surfaces in sync.
-    self:_refresh("fast", self.slider.dimen, true)
-    -- self:_refresh("ui", nil, false)
 end
 
 function QuickSettings:setVolume(value)
-    local state = getVolume()
-    if not state or not self.volume_slider then return end
+    if not self.volume_slider then return end
+    local state = self._vol_cache
+    if not state or (self._vol_cache_t or 0) < os.time() - 2 then state = getVolume() end
+    if not state then return end
     value = math.max(state.min, math.min(state.max, value))
-    if pcall(function() Device:setVolume(value) end) then
-        state.current = value
-        self.volume_slider:setBrightness(state)
-        self:_refresh("fast", self.volume_slider.dimen, true)
-    end
+    if value == state.current then return end
+    state.current = value
+    self._vol_cache, self._vol_cache_t = state, os.time()
+    self.volume_slider:setBrightness(state)
+    self:_sliderRefresh(self.volume_slider)
+    self:_applyLater("volume", function()
+        if type(Device.getVolume) == "function" and type(Device.setVolume) == "function" then
+            Device:setVolume(value)
+        else
+            require("appdock_volume").set(value)
+        end
+    end)
 end
 
 function QuickSettings:toggleWifi()
@@ -882,6 +1256,22 @@ function QuickSettings:toggleNightMode()
     local theme = self.appdock.settings.theme or {}
     self.appdock:setNightMode(theme.night_mode ~= true)
     self:rebuild(true)
+end
+
+function QuickSettings:toggleEditMode()
+    self.edit_mode = not self.edit_mode
+    self:rebuild(true)
+end
+
+-- Gear in the footer: open the Settings DApp (closes the dropdown).
+function QuickSettings:openSettings()
+    local manager = self.appdock and self.appdock:getDAppManager()
+    if not manager or type(manager.activate) ~= "function" then
+        UIManager:show(InfoMessage:new{ text = T("Settings are unavailable.", "Einstellungen sind nicht verfügbar.") })
+        return
+    end
+    UIManager:close(self)
+    UIManager:nextTick(function() manager:activate("settings", self.home) end)
 end
 
 function QuickSettings:openManager()
@@ -975,6 +1365,7 @@ function QuickSettings:clearNotifications()
 end
 
 function QuickSettings:rebuild(refresh)
+    applyTheme(self.appdock)
     local sw, sh = self.dimen.w, self.dimen.h
     -- Every measurement below was taken from 1512-px-wide reference
     -- screenshots (short screen side) and is scaled to the real screen.
@@ -985,13 +1376,13 @@ function QuickSettings:rebuild(refresh)
     local landscape = sw > sh * 1.15
     local simple_mode = type(self.appdock.isSimpleModeEnabled) == "function" and self.appdock:isSimpleModeEnabled("quick_settings")
 
-    local panel_w = R(762)
+    -- Portrait: one full-width column.  Landscape: panel on the right, the
+    -- notification card on the left (as on Android tablets).
+    local panel_w = landscape and R(900) or (sw - 2 * R(48))
     local x0 = landscape and (sw - R(224) - panel_w) or math.floor((sw - panel_w) / 2)
-    local card_w = R(805)
+    local card_w = landscape and R(805) or (panel_w + R(44))
     local card_x = landscape and R(202) or (x0 - R(22))
     if landscape then card_w = math.max(R(300), math.min(card_w, x0 - card_x - R(30))) end
-    local status_left = landscape and card_x or x0
-    local status_right = x0 + panel_w - R(7)
 
     -- State ---------------------------------------------------------------
     local brightness = self:_brightnessState()
@@ -1054,15 +1445,27 @@ function QuickSettings:rebuild(refresh)
             callback = function() self:toggleWallpaper() end,
         },
     }
-    local wide_tiles, circle_tiles = {}, {}
-    for _i, tile_id in ipairs(selected_tile_ids) do
-        local definition = tile_definitions[tile_id]
-        if definition then
-            if definition.wide and #wide_tiles < 2 then
-                wide_tiles[#wide_tiles + 1] = definition
-            else
-                circle_tiles[#circle_tiles + 1] = definition
-            end
+    local ALL_TILE_IDS = { "wifi", "night", "refresh", "edit", "rotate", "autorotate", "sleep", "power_saving", "wallpaper" }
+    local circle_tiles = {}
+    if self.edit_mode and not simple_mode then
+        -- Edit mode shows every tile; tapping one adds or removes it.
+        local selected = {}
+        for _i, tile_id in ipairs(selected_tile_ids) do selected[tile_id] = true end
+        for _i, tile_id in ipairs(ALL_TILE_IDS) do
+            local definition = tile_definitions[tile_id]
+            circle_tiles[#circle_tiles + 1] = {
+                title = definition.title, icon_kind = definition.icon_kind,
+                active = selected[tile_id] == true,
+                callback = function()
+                    self.appdock:setQuickTileEnabled(tile_id, not selected[tile_id])
+                    self:rebuild(true)
+                end,
+            }
+        end
+    else
+        for _i, tile_id in ipairs(selected_tile_ids) do
+            local definition = tile_definitions[tile_id]
+            if definition then circle_tiles[#circle_tiles + 1] = definition end
         end
     end
 
@@ -1076,76 +1479,74 @@ function QuickSettings:rebuild(refresh)
         table.insert(content, widget)
         return widget
     end
-
-    -- Status line: time + date on the left, wifi / battery on the right.
-    local status_cy = R(48)
-    local time_widget = TextWidget:new{ text = os.date("%H:%M"), face = Font:getFace("cfont", R(27)), fgcolor = solid(GC.white), bold = true, padding = 0 }
-    add(time_widget, status_left, status_cy - math.floor(time_widget:getSize().h / 2))
-    local date_widget = TextWidget:new{ text = os.date("%a, %d. %b"), face = Font:getFace("cfont", R(27)), fgcolor = solid(GC.white), bold = true, padding = 0 }
-    add(date_widget, status_left + time_widget:getSize().w + R(20), status_cy - math.floor(date_widget:getSize().h / 2))
-    local cursor = status_right
-    local battery, charging = getBatteryInfo()
-    if charging then
-        add(Glass.Icon:new{ kind = "bolt", size = R(26), color = GC.white }, cursor - R(22), status_cy - R(13))
-        cursor = cursor - R(24)
+    -- Notification cards live in their own group: they slide in from the left
+    -- after the sheet has opened, independent of the sheet's vertical motion.
+    local cards_group = OverlapGroup:new{
+        dimen = Geom:new{ w = sw, h = sh },
+        allow_mirroring = false,
+    }
+    local function add_card(widget, x, y)
+        widget.overlap_offset = { math.floor(x), math.floor(y) }
+        table.insert(cards_group, widget)
+        return widget
     end
+
+    -- Status row (sketch): time left, date centred, battery right ----------
+    local status_cy = R(52)
+    local left_x, right_x = x0 + R(10), x0 + panel_w - R(10)
+    local time_widget = TextWidget:new{ text = os.date("%H:%M"), face = Font:getFace("cfont", R(32)), fgcolor = solid(GC.white), bold = true, padding = 0 }
+    add(time_widget, left_x, status_cy - math.floor(time_widget:getSize().h / 2))
+    local date_text = os.date("%a") .. ", " .. tostring(tonumber(os.date("%d"))) .. "." .. tostring(tonumber(os.date("%m"))) .. "."
+    local date_widget = TextWidget:new{ text = date_text, face = Font:getFace("cfont", R(30)), fgcolor = solid(GC.white), bold = true, padding = 0 }
+    local date_size = date_widget:getSize()
+    add(date_widget, x0 + math.floor((panel_w - date_size.w) / 2), status_cy - math.floor(date_size.h / 2))
+    local cursor = right_x
+    local battery, charging = getBatteryInfo()
     if battery then
-        local bw, bh, inset = R(44), R(27), R(3)
-        local bx = cursor - bw
-        add(Glass.Shape:new{ width = bw, height = bh, radius = R(8), color = GC.white }, bx, status_cy - math.floor(bh / 2))
-        add(Glass.Shape:new{ width = bw - 2 * inset, height = bh - 2 * inset, radius = R(6), color = GC.battery_in }, bx + inset, status_cy - math.floor(bh / 2) + inset)
-        local battery_text = TextWidget:new{ text = tostring(battery), face = Font:getFace("cfont", R(19)), fgcolor = solid(GC.white), bold = true, padding = 0 }
+        local bw, bh, inset = R(46), R(26), R(3)
+        local bx = cursor - bw - R(4)
+        local by = status_cy - math.floor(bh / 2)
+        add(Glass.Shape:new{ width = R(4), height = R(12), radius = R(2), color = GC.white }, bx + bw, status_cy - R(6))
+        add(Glass.Shape:new{ width = bw, height = bh, radius = R(8), color = GC.white }, bx, by)
+        add(Glass.Shape:new{ width = bw - 2 * inset, height = bh - 2 * inset, radius = R(6), color = GC.battery_in }, bx + inset, by + inset)
+        local fill_w = math.max(R(4), math.floor((bw - 2 * inset) * math.max(0, math.min(100, battery)) / 100))
+        add(Glass.Shape:new{ width = fill_w, height = bh - 2 * inset, radius = R(6), color = GC.white }, bx + inset, by + inset)
+        local battery_text = TextWidget:new{ text = tostring(battery) .. "%", face = Font:getFace("cfont", R(28)), fgcolor = solid(GC.white), bold = true, padding = 0 }
         local bsize = battery_text:getSize()
-        add(battery_text, bx + math.floor((bw - bsize.w) / 2), status_cy - math.floor(bsize.h / 2))
-        cursor = bx - R(18)
+        add(battery_text, bx - R(12) - bsize.w, status_cy - math.floor(bsize.h / 2))
+        cursor = bx - R(12) - bsize.w - R(16)
+    end
+    if charging then
+        add(Glass.Icon:new{ kind = "bolt", size = R(26), color = GC.white }, cursor - R(26), status_cy - R(13))
+        cursor = cursor - R(34)
     end
     if wifi_on then
         add(Glass.Icon:new{ kind = "wifi", size = R(32), color = GC.white }, cursor - R(32), status_cy - R(16))
     end
 
-    -- Header buttons (edit / settings), 127 px below the top in the reference.
-    local header_cy = R(127)
-    local header_box, header_icon = R(64), R(36)
-    for _i, entry in ipairs({ { kind = "pencil", cx = 644 }, { kind = "gear", cx = 727 } }) do
-        add(QuickTile:new{
-            appdock = self.appdock, title = "", icon_kind = entry.kind, kind = "bare",
-            circle_diameter = header_icon, width = header_box, height = header_box,
-            callback = function() self:openManager() end,
-        }, x0 + R(entry.cx) - math.floor(header_box / 2), header_cy - math.floor(header_box / 2))
-    end
-
-    -- Two columns: pills on the left, sliders on the right.
-    local tile_h = R(136)
-    local col_w = R(370)
-    local col2_x = x0 + panel_w - col_w
-    local row1_y = R(186)
-    local row2_y = row1_y + tile_h + R(20)
-    local tile_icon_count = 0
-    for index, tile in ipairs(wide_tiles) do
-        tile_icon_count = tile_icon_count + 1
-        add(QuickTile:new{
-            appdock = self.appdock, title = tile.title, icon_kind = tile.icon_kind,
-            subtitle = tile.subtitle, active = tile.active, callback = tile.callback,
-            kind = "wide", width = col_w, height = tile_h,
-        }, x0, index == 1 and row1_y or row2_y)
-    end
+    -- Sliders side by side: brightness left, volume right -------------------
+    local slider_gap = R(24)
+    local slider_w = math.floor((panel_w - slider_gap) / 2)
+    local slider_h = R(112)
+    local slider_y = R(112)
+    self.slider = add(BrightnessSlider:new{
+        sheet = self, width = slider_w, height = slider_h, brightness = brightness,
+        icon_kind = "sun", show_corner = false,
+    }, x0, slider_y)
     self.volume_slider = add(BrightnessSlider:new{
-        sheet = self, width = col_w, height = tile_h, brightness = volume,
+        sheet = self, width = slider_w, height = slider_h, brightness = volume,
         icon_kind = "headphones", show_corner = false,
         on_set = function(value) self:setVolume(value) end,
-    }, col2_x, row1_y)
-    self.slider = add(BrightnessSlider:new{
-        sheet = self, width = col_w, height = tile_h, brightness = brightness,
-        icon_kind = "sun", show_corner = true,
-    }, col2_x, row2_y)
+    }, x0 + slider_w + slider_gap, slider_y)
 
-    -- Round tiles: five columns, label underneath (max. two lines).
-    local circle_d = R(117)
+    -- Quick access circles (five per row, label underneath) -------------------
+    local circle_d = R(108)
     local cell_w = math.floor(panel_w / 5)
     local circle_cell_h = circle_d + R(80)
-    local circle_top = R(528)
-    local circle_pitch = R(198)
-    local circle_rows = math.ceil(#circle_tiles / 5)
+    local circle_top = slider_y + slider_h + R(44)
+    local circle_pitch = circle_d + R(84)
+    local circle_rows = math.max(1, math.ceil(#circle_tiles / 5))
+    local tile_icon_count = 0
     for index, tile in ipairs(circle_tiles) do
         tile_icon_count = tile_icon_count + 1
         local col = (index - 1) % 5
@@ -1157,24 +1558,49 @@ function QuickSettings:rebuild(refresh)
         }, x0 + col * cell_w, circle_top + row * circle_pitch)
     end
 
-    local panel_bottom = row2_y + tile_h
-    local pager_y
-    if circle_rows > 0 then
-        pager_y = circle_top + (circle_rows - 1) * circle_pitch + R(209)
-        panel_bottom = pager_y + R(20)
+    -- Footer row: edit quick access (left), handle (centre), settings (right) --
+    local circles_bottom = circle_top + (circle_rows - 1) * circle_pitch + circle_d + R(72)
+    local footer_cy = circles_bottom + R(42)
+    local footer_box, footer_icon = R(76), R(42)
+    if not simple_mode then
+        add(QuickTile:new{
+            appdock = self.appdock, title = "", icon_kind = self.edit_mode and "check" or "pencil", kind = "bare",
+            circle_diameter = footer_icon, width = footer_box, height = footer_box,
+            callback = function() self:toggleEditMode() end,
+        }, x0, footer_cy - math.floor(footer_box / 2))
     end
-    if pager_y and not simple_mode then
-        local bar_w, bar_h = R(134), R(6)
+    add(QuickTile:new{
+        appdock = self.appdock, title = "", icon_kind = "gear", kind = "bare",
+        circle_diameter = footer_icon, width = footer_box, height = footer_box,
+        callback = function() self:openSettings() end,
+    }, x0 + panel_w - footer_box, footer_cy - math.floor(footer_box / 2))
+
+    local pager_y = footer_cy
+    if self.edit_mode then
+        local hint = TextWidget:new{
+            text = T("Tap to show or hide", "Antippen zum Ein-/Ausblenden"),
+            face = Font:getFace("cfont", R(24)), fgcolor = solid(GC.white), bold = true,
+            max_width = panel_w - 2 * footer_box - R(30), padding = 0,
+        }
+        local hsize = hint:getSize()
+        add(hint, x0 + math.floor((panel_w - hsize.w) / 2), footer_cy - math.floor(hsize.h / 2))
+    elseif not simple_mode then
+        local bar_w, bar_h = R(160), R(8)
         add(Glass.Shape:new{ width = bar_w, height = bar_h, radius = math.floor(bar_h / 2), color = GC.pager },
             x0 + math.floor((panel_w - bar_w) / 2), pager_y - math.floor(bar_h / 2))
     end
+    local panel_bottom = footer_cy + footer_box
+    self.footer_top = footer_cy - math.floor(footer_box / 2)
+    self.sheet_radius = R(40)
+    self.sheet_edge = R(4)
+    local row1_y, tile_h, row2_y = slider_y, slider_h, slider_y
 
     -- Card column: ongoing media + notifications -------------------------------
     local card_y = landscape and R(94) or (panel_bottom + R(35))
     local media_snapshot = Media.snapshot()
     if media_snapshot then
         local media_h = scale(132)
-        add(MediaCard:new{
+        add_card(MediaCard:new{
             media = media_snapshot, width = card_w, height = media_h, compact = false,
             on_action = function(action, argument)
                 Media.invoke(action, argument)
@@ -1192,17 +1618,17 @@ function QuickSettings:rebuild(refresh)
         local card_radius = R(34)
         if #notification_items == 0 then
             local card_h = R(108)
-            add(Glass.Shape:new{ width = card_w, height = card_h, radius = card_radius, color = GC.glass }, card_x, card_y)
+            add_card(Glass.Shape:new{ width = card_w, height = card_h, radius = card_radius, color = GC.glass }, card_x, card_y)
             local empty = TextWidget:new{ text = _("No notifications"), face = Font:getFace("cfont", R(27)), fgcolor = solid(GC.white), bold = true, max_width = card_w - R(40), padding = 0 }
             local esize = empty:getSize()
-            add(empty, card_x + math.floor((card_w - esize.w) / 2), card_y + math.floor((card_h - esize.h) / 2))
+            add_card(empty, card_x + math.floor((card_w - esize.w) / 2), card_y + math.floor((card_h - esize.h) / 2))
             cards_bottom = card_y + card_h
         else
             local pad, row_h, row_gap, action_h = R(16), R(84), R(8), R(56)
             local card_h = pad + #notification_items * (row_h + row_gap) + action_h + pad - row_gap
-            add(Glass.Shape:new{ width = card_w, height = card_h, radius = card_radius, color = GC.glass }, card_x, card_y)
+            add_card(Glass.Shape:new{ width = card_w, height = card_h, radius = card_radius, color = GC.glass }, card_x, card_y)
             for index, notification in ipairs(notification_items) do
-                add(NotificationRow:new{
+                add_card(NotificationRow:new{
                     notification = notification, width = card_w - 2 * pad, height = row_h,
                     callback = function()
                         self.appdock:markNotificationRead(notification.id)
@@ -1212,11 +1638,11 @@ function QuickSettings:rebuild(refresh)
             end
             local action_y = card_y + card_h - pad - action_h
             local action_w = math.floor((card_w - 2 * pad - R(12)) / 2)
-            add(QuickTile:new{
+            add_card(QuickTile:new{
                 appdock = self.appdock, title = _("Read all"), active = false, callback = function() self:markAllNotificationsRead() end,
                 kind = "wide", width = action_w, height = action_h, show_corner = false,
             }, card_x + pad, action_y)
-            add(QuickTile:new{
+            add_card(QuickTile:new{
                 appdock = self.appdock, title = _("Clear all"), active = false, callback = function() self:clearNotifications() end,
                 kind = "wide", width = action_w, height = action_h, show_corner = false,
             }, card_x + pad + action_w + R(12), action_y)
@@ -1238,10 +1664,10 @@ function QuickSettings:rebuild(refresh)
         simple_mode = simple_mode,
         landscape_panel = landscape,
         glass = true,
-        tile_count = #wide_tiles + #circle_tiles,
+        tile_count = #circle_tiles,
         tile_icon_count = tile_icon_count,
         has_close_button = true,
-        has_grab_handle = pager_y ~= nil and not simple_mode,
+        has_grab_handle = not simple_mode and not self.edit_mode,
         slider_has_thumb = self.slider._thumb_x ~= nil,
         show_notifications = show_notifications,
         compact = false,
@@ -1258,32 +1684,134 @@ function QuickSettings:rebuild(refresh)
         card_w = card_w,
     }
 
+    self:_freeCaches(true)
+    self._cache_failed = nil
+    self.panel_h = panel_bottom + R(14)
+    self.cards_extent = card_x + card_w + R(12)
+    self.cards_rect = Geom:new{ x = 0, y = landscape and R(94) or (panel_bottom + R(35)), w = self.cards_extent, h = math.max(R(108), cards_bottom - (landscape and R(94) or (panel_bottom + R(35)))) }
+    self.offset_y = self.offset_y and math.max(-self.panel_h, math.min(0, self.offset_y)) or -self.panel_h
     self:clear()
     self[1] = content
+    self[2] = cards_group
+    self:_applyCards()
     if refresh then
         self:_refresh("ui", nil, true)
+    end
+end
+
+function QuickSettings:_drawSheet(bb, x, y)
+    local r = self.sheet_radius or 0
+    local h = (self.panel_h or 0) + r
+    Glass.drawShape(bb, x, y - r, self.dimen.w, h, r, GC.outline or GC.white_soft)
+    Glass.drawShape(bb, x, y - r, self.dimen.w, h - (self.sheet_edge or 0), r, GC.sheet)
+    if self[1] then self[1]:paintTo(bb, x, y) end
+end
+
+function QuickSettings:_freeCaches(keep_bg)
+    if self._slider_base and self._slider_base.free then pcall(self._slider_base.free, self._slider_base) end
+    self._slider_base, self._slider_base_failed = nil, nil
+    if self._sheet_cache and self._sheet_cache.free then pcall(self._sheet_cache.free, self._sheet_cache) end
+    self._sheet_cache = nil
+    if not keep_bg then
+        if self._bg and self._bg.free then pcall(self._bg.free, self._bg) end
+        self._bg = nil
+    end
+end
+
+-- Sheet + content are rendered once into an off-screen buffer; while the
+-- sheet moves, a frame is just a copy of it (no widget layout, no text).
+function QuickSettings:_buildSheetCache(kind)
+    local w, h = self.dimen.w, self.panel_h
+    if not self._sheet_cache and not self._cache_failed then
+        local ok, cache = pcall(function()
+            local c = Blitbuffer.new(w, h, kind)
+            c:fill(Blitbuffer.COLOR_WHITE)
+            self:_drawSheet(c, 0, 0)
+            dither(c, 0, 0, w, h)
+            return c
+        end)
+        if ok and cache then self._sheet_cache = cache else self._cache_failed = true end
+    end
+    return self._sheet_cache
+end
+
+function QuickSettings:_blitSheet(bb, x, y, off)
+    local w, h = self.dimen.w, self.panel_h
+    local cache = self:_buildSheetCache(bb:getType())
+    if not cache then
+        self:_drawSheet(bb, x, y + off)
+        return dither(bb, x, y, w, math.min(self.dimen.h, h + off))
+    end
+    local dy, sy = y + off, 0
+    if dy < y then sy = y - dy; dy = y end
+    local hh = h - sy
+    if hh <= 0 then return end
+    bb:blitFrom(cache, x, dy, 0, sy, w, hh)
+    -- give the rounded bottom corners back to the page below
+    local bg, r = self._bg, self.sheet_radius or 0
+    if bg and r > 0 then
+        for row = h - r, h - 1 do
+            local sy_row = y + off + row
+            if sy_row >= y and sy_row < y + self.dimen.h then
+                local d = row + .5 - (h - r)
+                local inset = math.floor(r - math.sqrt(math.max(0, r * r - d * d)))
+                if inset > 0 then
+                    bb:blitFrom(bg, x, sy_row, 0, sy_row - y, inset, 1)
+                    bb:blitFrom(bg, x + w - inset, sy_row, w - inset, sy_row - y, inset, 1)
+                end
+            end
+        end
     end
 end
 
 function QuickSettings:paintTo(bb, x, y)
     local range = self.ges_events.TapOutsideQuickSettings[1].range
     range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h
-    -- Real backdrop blur: the page below the shade is captured once (first
-    -- paint, while the screen still shows the clean page), blurred and tinted,
-    -- then simply blitted on every later repaint. If anything in that path
-    -- fails, the guarded frosted veil used by AppDock's dialogs takes over.
-    if not self._backdrop and not self._backdrop_failed then
-        self._backdrop = Glass.buildBackdrop(bb, self.dimen.w, self.dimen.h, x, y)
-        self._backdrop_failed = self._backdrop == nil
+    self.dimen.x, self.dimen.y = x, y
+    self._pending = false
+    local off = self.offset_y or -(self.panel_h or 0)
+    -- Remember the untouched page once (the sheet starts hidden).
+    if not self._bg and not self._bg_failed and off <= -(self.panel_h or 0) + 2 then
+        local ok, snap = pcall(function()
+            local c = Blitbuffer.new(self.dimen.w, self.dimen.h, bb:getType())
+            c:blitFrom(bb, 0, 0, x, y, self.dimen.w, self.dimen.h)
+            return c
+        end)
+        if ok and snap then self._bg = snap else self._bg_failed = true end
     end
-    local drawn = false
-    if self._backdrop then
-        drawn = pcall(bb.blitFrom, bb, self._backdrop, x, y, 0, 0, self.dimen.w, self.dimen.h)
+    -- Rows the sheet covered in the previous frame are restored from it.
+    local moving = (self._anim ~= nil or self.dragging) and self._bg ~= nil
+    if self._bg and self._flush_h then
+        local rh = math.min(self.dimen.h, self._flush_h)
+        -- While the sheet moves it is an opaque copy, so the page is only
+        -- restored below the sheet's bottom edge, never behind it.
+        local from = 0
+        if moving and not self._cache_failed then
+            from = math.max(0, math.min(rh, off + (self.panel_h or 0)))
+        end
+        if rh > from then
+            pcall(bb.blitFrom, bb, self._bg, x, y + from, 0, from, self.dimen.w, rh - from)
+        end
     end
-    if not drawn and AppDockDialogs.paintFrostedVeil then
-        AppDockDialogs.paintFrostedVeil(bb, self.dimen.w, self.dimen.h)
+    self._flush_h = nil
+    if off + (self.panel_h or 0) > 0 then
+        if moving then
+            self:_blitSheet(bb, x, y, off)
+        else
+            self:_drawSheet(bb, x, y + off)
+            dither(bb, x, y, self.dimen.w, math.min(self.dimen.h, off + self.panel_h))
+        end
     end
-    return InputContainer.paintTo(self, bb, x, y)
+    -- Hidden cards (off screen to the left) are not painted at all: drawing
+    -- them in every drag frame was a large part of the lag.
+    local r = self.cards_rect
+    if self[2] and r and (self.cards_p or 0) > 0 then
+        local dx = self.cards_dx or 0
+        self[2]:paintTo(bb, x + dx, y)
+        dither(bb, x, y + r.y, math.min(self.dimen.w, r.w + dx), math.min(r.h, self.dimen.h - r.y))
+    end
+    -- Moves that arrived while this frame was pending go out next.
+    if self._acc_h then UIManager:nextTick(function() self:_flush() end) end
 end
 
 function QuickSettings:onTapOutsideQuickSettings(arg, ges_ev)
@@ -1297,25 +1825,40 @@ function QuickSettings:onTapOutsideQuickSettings(arg, ges_ev)
 end
 
 function QuickSettings:onShow()
+    if not self._shown_once then
+        self._shown_once = true
+        if not self.dragging then
+            UIManager:nextTick(function()
+                if not self._closing then self:_animateTo(0, function() self:_slideCards() end) end
+            end)
+        end
+    end
     return true
 end
 
 function QuickSettings:onCloseWidget()
-    if self._backdrop and self._backdrop.free then pcall(self._backdrop.free, self._backdrop) end
-    self._backdrop = nil
-    self._backdrop_failed = nil
+    self._anim = nil
+    self._closed_out = true
+    self:_freeCaches(false)
 end
 
 function QuickSettings:onClose()
     if self._closing then return true end
-    UIManager:close(self)
+    self._closing = true
+    self._anim = nil
+    self.dragging = false
+    if (self.cards_p or 0) > 0 then self:_setCards(0) end
+    self:_animateTo(-self.panel_h, function() UIManager:close(self) end)
     return true
 end
 
 -- Rotation (9.6.0): the blurred backdrop was captured at the old size.
 Rotation.attach(QuickSettings, { relayout = function(self)
-    if self._backdrop and self._backdrop.free then pcall(self._backdrop.free, self._backdrop) end
-    self._backdrop, self._backdrop_failed = nil, nil
+    self.dimen = Screen:getSize()
+    self:_freeCaches(false)
+    self._bg_failed = nil
+    self:_freeCaches(false)
+    self._bg_failed = nil
     self:rebuild(false)
 end })
 

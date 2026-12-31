@@ -932,6 +932,7 @@ function Shorts:_startShort(instance, context, result, prefetch, prefetch_index)
         title = result.title,
         video_id = result.id,
         duration = result.duration,
+        short = true,
         slug = candidate:match("([^/]+)%.bwr$") or slug,
         prefetch = prefetch == true,
         prefetch_index = prefetch_index,

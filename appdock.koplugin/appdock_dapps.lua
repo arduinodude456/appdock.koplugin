@@ -6,6 +6,7 @@ usable in a later split-screen host without global-layout rewrites.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local JSON = require("json")
+local logger = require("logger")
 local ok_subprocess, Subprocess = pcall(require, "ffi/util")
 local AppDockDialogs = require("appdock_dialogs")
 local ButtonDialog = AppDockDialogs.ButtonDialog
@@ -23,6 +24,8 @@ local InputContainer = require("ui/widget/container/inputcontainer")
 local InputDialog = AppDockDialogs.InputDialog
 local DeviceControls = require("appdock_device_controls")
 local WindowDither = require("appdock_dither")
+local hc_ok, HomescreenType = pcall(require, "appdock_honeycomb")
+if not hc_ok then HomescreenType = nil end
 local health_ok, Health = pcall(require, "appdock_health")
 if not health_ok then Health = nil end
 local features_ok, Features = pcall(require, "appdock_features")
@@ -52,7 +55,22 @@ local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local Widget = require("ui/widget/widget")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
-local _ = require("gettext")
+local gettext = require("gettext")
+-- German texts for the Settings screens live in appdock_de_ui.lua; any other string,
+-- and every other language, goes through KOReader's gettext as before.
+local de_ui_cache
+local function _(msg)
+    local lang = G_reader_settings and G_reader_settings.readSetting and G_reader_settings:readSetting("language")
+    if type(lang) == "string" and lang:sub(1, 2) == "de" then
+        if de_ui_cache == nil then
+            local ok_dict, dict = pcall(require, "appdock_de_ui")
+            de_ui_cache = (ok_dict and type(dict) == "table") and dict or false
+        end
+        local hit = de_ui_cache and de_ui_cache[msg]
+        if hit then return hit end
+    end
+    return gettext(msg)
+end
 local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
 if not ok_lfs then lfs = require("lfs") end
 
@@ -129,15 +147,6 @@ local DAppRecents = InputContainer:extend{
     focus = nil,
     covers_fullscreen = true,
 }
-
--- One Android-style recents card: app tile + title above a rounded preview.
-local RecentCard = InputContainer:extend{
-    app = nil, thumb = nil, width = nil, height = nil, header_h = nil,
-    on_open = nil, on_close = nil, on_focus = nil, focused = false, dimen = nil,
-}
-
--- Draws a pre-scaled screenshot into the card body.
-local RecentThumb = Widget:extend{ bb = nil, width = 0, height = 0 }
 
 -- Full app list opened from the recents bar: searchable, paged grid.
 local AllAppsDrawer = InputContainer:extend{
@@ -258,10 +267,20 @@ local SettingsRow = InputContainer:extend{
     enabled = false,
     show_state = true,
     toggle = false,
+    -- indicator: "radio" or "check" draws a selection mark on the right
+    -- (used by settings sub pages); `checked` is its state.
+    indicator = nil,
+    checked = false,
     group_position = "single",
     callback = nil,
     width = nil,
     height = nil,
+}
+
+local SettingsBackButton = InputContainer:extend{
+    width = nil,
+    height = nil,
+    callback = nil,
 }
 
 local StorageSummary = Widget:extend{
@@ -329,6 +348,7 @@ local SETTINGS_ICON_COLORS = {
     storage = color(0, 131, 144, Blitbuffer.COLOR_DARK_GRAY),
     simple = color(0, 135, 88, Blitbuffer.COLOR_DARK_GRAY),
     lockscreen = color(94, 84, 220, Blitbuffer.COLOR_DARK_GRAY),
+    homescreen = color(222, 45, 120, Blitbuffer.COLOR_DARK_GRAY),
     dockai = color(16, 163, 127, Blitbuffer.COLOR_DARK_GRAY),
     other = color(118, 118, 118, Blitbuffer.COLOR_DARK_GRAY),
     search = color(118, 118, 118, Blitbuffer.COLOR_DARK_GRAY),
@@ -416,6 +436,138 @@ function RefreshIntervalDialog:paintTo(bb, x, y)
     return InputContainer.paintTo(self, bb, x, y)
 end
 function RefreshIntervalDialog:onCloseWidget() UIManager:setDirty("all", "ui") end
+
+-- Screen DPI: slider that controls KOReader's screen DPI (same settings the stock "Screen DPI" menu writes).
+-- Dragging only changes the pending value (live preview); "Apply" saves it and asks for the restart KOReader needs.
+local ScreenDpiDialog = InputContainer:extend{ appdock = nil, dimen = nil, track = nil, thumb = nil }
+local DPI_MIN, DPI_MAX, DPI_STEP = 90, 640, 5
+local DPI_MARKS = { 120, 160, 240, 320, 480 }
+local function dpiSizeName(dpi)
+    if dpi <= 140 then return _("Small") end
+    if dpi <= 200 then return _("Medium") end
+    if dpi <= 280 then return _("Large") end
+    if dpi <= 400 then return _("Extra large") end
+    return _("Huge")
+end
+local function dpiIsAuto() return Screen.dpi_override == nil end
+local function dpiAutoValue()
+    local value = Screen.device and Screen.device.screen_dpi
+    if type(value) ~= "number" then value = Device.display_dpi end
+    return type(value) == "number" and math.floor(value + .5) or nil
+end
+local function dpiSummary()
+    local value = Screen:getDPI() or 0
+    if dpiIsAuto() then return string.format(_("Auto · %d DPI"), value) end
+    return string.format("%d DPI · %s", value, dpiSizeName(value))
+end
+local function applyScreenDpi(value)
+    local text = value and string.format(_("DPI set to %d. This will take effect after restarting."), value)
+        or _("DPI set to auto. This will take effect after restarting.")
+    G_reader_settings:saveSetting("screen_dpi", value)
+    G_reader_settings:saveSetting("screen_dpi_auto", value == nil)
+    if value then G_reader_settings:saveSetting("custom_screen_dpi", value) end
+    pcall(function() G_reader_settings:flush() end)
+    Device:setScreenDPI(value)
+    UIManager:askForRestart(text)
+end
+function ScreenDpiDialog:init()
+    applyTheme(self.appdock); self.dimen = Screen:getSize()
+    self.start_dpi = Screen:getDPI() or 135
+    self.base_scale = math.max(1, self.start_dpi)
+    self.pending = math.max(DPI_MIN, math.min(DPI_MAX, self.start_dpi))
+    self._hit = Geom:new{ x = 0, y = 0, w = 0, h = 0 }
+    local function range() return self._hit end
+    self.ges_events = {
+        TapScreenDpi = { GestureRange:new{ ges = "tap", range = range } },
+        PanScreenDpi = { GestureRange:new{ ges = "pan", range = range } },
+        PanReleaseScreenDpi = { GestureRange:new{ ges = "pan_release", range = range } },
+    }
+    self:rebuild()
+end
+function ScreenDpiDialog:_set(value)
+    value = math.floor(value / DPI_STEP + .5) * DPI_STEP
+    value = math.max(DPI_MIN, math.min(DPI_MAX, value))
+    if value == self.pending then return end
+    self.pending = value
+    self:rebuild(); UIManager:setDirty(self, "ui")
+    if UIManager.forceRePaint then UIManager:forceRePaint() end
+end
+function ScreenDpiDialog:_setFromGesture(_, ges_ev)
+    if not self.track or not ges_ev or not ges_ev.pos then return true end
+    local d = self.track.dimen
+    local x = math.max(d.x, math.min(d.x + d.w, ges_ev.pos.x))
+    self:_set(DPI_MIN + (x - d.x) / math.max(1, d.w) * (DPI_MAX - DPI_MIN))
+    return true
+end
+ScreenDpiDialog.onTapScreenDpi, ScreenDpiDialog.onPanScreenDpi, ScreenDpiDialog.onPanReleaseScreenDpi = ScreenDpiDialog._setFromGesture, ScreenDpiDialog._setFromGesture, ScreenDpiDialog._setFromGesture
+function ScreenDpiDialog:rebuild()
+    local width, height = self.dimen.w, self.dimen.h
+    local panel_w = math.min(width - scale(24), scale(580))
+    local panel_h = math.min(height - scale(24), scale(480))
+    local left, top = math.floor((width - panel_w) / 2), math.floor((height - panel_h) / 2)
+    local pad = scale(30)
+    local inner_w = panel_w - 2 * pad
+    local ratio = (self.pending - DPI_MIN) / (DPI_MAX - DPI_MIN)
+    local items = {}
+    local function add(widget) items[#items + 1] = widget end
+    local function text(str, size, color, bold, x, y, max_w)
+        return TextWidget:new{ text = str, face = Font:getFace("cfont", size), fgcolor = color, bold = bold, padding = 0,
+            max_width = max_w, overlap_offset = { x, y } }
+    end
+    add(Gradient.background(width, height, function() return FrameContainer:new{ width = width, height = height, padding = 0, bordersize = 0, background = PALETTE.background, emptySizedWidget(width, height) } end))
+    add(FrameContainer:new{ width = panel_w, height = panel_h, padding = scale(24), bordersize = 0, radius = scale(18), background = PALETTE.surface, emptySizedWidget(panel_w, panel_h), overlap_offset = { left, top } })
+    add(text(_("Screen DPI"), scale(22), PALETTE.on_surface, true, left + pad, top + scale(24), inner_w))
+    add(TextWidget:new{ text = _("Higher values make text and icons bigger."), face = Font:getFace("smallinfofont", scale(13)), fgcolor = PALETTE.on_variant, padding = 0, max_width = inner_w, overlap_offset = { left + pad, top + scale(68) } })
+    -- live preview: the text is drawn at the size it would have at the pending DPI
+    local card_y, card_h = top + scale(104), scale(92)
+    add(FrameContainer:new{ width = inner_w, height = card_h, padding = 0, bordersize = 0, radius = scale(14), background = PALETTE.surface_variant, emptySizedWidget(inner_w, card_h), overlap_offset = { left + pad, card_y } })
+    local preview_size = math.max(scale(9), math.min(scale(54), math.floor(scale(22) * self.pending / self.base_scale + .5)))
+    local preview = TextWidget:new{ text = _("Aa Sample"), face = Font:getFace("cfont", preview_size), fgcolor = PALETTE.on_surface, padding = 0, max_width = inner_w - scale(36) }
+    local ph = preview:getSize().h
+    preview.overlap_offset = { left + pad + scale(18), card_y + math.floor((card_h - ph) / 2) }
+    add(preview)
+    -- value + size name
+    local value_y = top + scale(212)
+    add(text(string.format("%d DPI", self.pending), scale(32), PALETTE.on_surface, true, left + pad, value_y, scale(220)))
+    add(text(dpiSizeName(self.pending), scale(16), PALETTE.on_variant, false, left + pad, value_y + scale(54), scale(220)))
+    local chip_w, chip_h = scale(58), scale(42)
+    add(ActionChip:new{ title = "−", width = chip_w, height = chip_h, background = PALETTE.secondary, foreground = PALETTE.on_secondary,
+        callback = function() self:_set(self.pending - DPI_STEP) end, overlap_offset = { left + panel_w - pad - 2 * chip_w - scale(10), value_y + scale(6) } })
+    add(ActionChip:new{ title = "+", width = chip_w, height = chip_h, background = PALETTE.secondary, foreground = PALETTE.on_secondary,
+        callback = function() self:_set(self.pending + DPI_STEP) end, overlap_offset = { left + panel_w - pad - chip_w, value_y + scale(6) } })
+    -- slider
+    local track_x, track_y, track_w, track_h = left + pad, top + scale(318), inner_w, scale(10)
+    self.track = FrameContainer:new{ dimen = Geom:new{ x = track_x, y = track_y, w = track_w, h = track_h }, width = track_w, height = track_h, padding = 0, bordersize = 0, radius = scale(5), background = PALETTE.surface_variant, emptySizedWidget(track_w, track_h), overlap_offset = { track_x, track_y } }
+    add(self.track)
+    local fill_w = math.max(track_h, math.floor(ratio * track_w))
+    add(FrameContainer:new{ width = fill_w, height = track_h, padding = 0, bordersize = 0, radius = scale(5), background = PALETTE.primary, emptySizedWidget(fill_w, track_h), overlap_offset = { track_x, track_y } })
+    for _i, mark in ipairs(DPI_MARKS) do
+        local mx = math.floor(track_x + (mark - DPI_MIN) / (DPI_MAX - DPI_MIN) * track_w)
+        local tick_w, tick_h = scale(3), scale(8)
+        add(FrameContainer:new{ width = tick_w, height = tick_h, padding = 0, bordersize = 0, background = PALETTE.outline, emptySizedWidget(tick_w, tick_h), overlap_offset = { mx - 1, track_y + track_h + scale(6) } })
+        local label = TextWidget:new{ text = tostring(mark), face = Font:getFace("smallinfofont", scale(11)), fgcolor = PALETTE.on_variant, padding = 0 }
+        label.overlap_offset = { mx - math.floor(label:getSize().w / 2), track_y + track_h + scale(16) }
+        add(label)
+    end
+    local thumb_size = scale(36)
+    self.thumb = FrameContainer:new{ width = thumb_size, height = thumb_size, padding = 0, bordersize = scale(3), color = PALETTE.surface, radius = scale(18), background = PALETTE.on_surface, emptySizedWidget(thumb_size - 2 * scale(3), thumb_size - 2 * scale(3)),
+        overlap_offset = { math.floor(track_x + ratio * track_w - thumb_size / 2), track_y - math.floor((thumb_size - track_h) / 2) } }
+    add(self.thumb)
+    self._hit.x, self._hit.y, self._hit.w, self._hit.h = track_x - scale(18), track_y - scale(26), track_w + scale(36), track_h + scale(52)
+    -- bottom actions
+    local by, bh = top + panel_h - scale(62), scale(44)
+    local auto_text = dpiAutoValue() and string.format(_("Auto (%d)"), dpiAutoValue()) or _("Auto")
+    add(ActionChip:new{ title = auto_text, width = scale(130), height = bh, background = PALETTE.secondary, foreground = PALETTE.on_secondary,
+        callback = function() UIManager:close(self); applyScreenDpi(nil) end, overlap_offset = { left + pad, by } })
+    add(ActionChip:new{ title = _("Cancel"), width = scale(110), height = bh, background = PALETTE.secondary, foreground = PALETTE.on_secondary,
+        callback = function() UIManager:close(self) end, overlap_offset = { left + panel_w - pad - scale(110) - scale(10) - scale(120), by } })
+    add(ActionChip:new{ title = _("Apply"), width = scale(120), height = bh,
+        callback = function() local value = self.pending; UIManager:close(self); applyScreenDpi(value) end, overlap_offset = { left + panel_w - pad - scale(120), by } })
+    local content = OverlapGroup:new{ dimen = Geom:new{ w = width, h = height }, allow_mirroring = false }
+    for _i, item in ipairs(items) do content[#content + 1] = item end
+    self:clear(); self[1] = content
+end
+function ScreenDpiDialog:onCloseWidget() UIManager:setDirty("all", "ui") end
 local LEGACY_FILE_HANDLERS = {
     night_lua = { "lua" },
     dreader = { "epub", "html", "htm", "xhtml" },
@@ -927,6 +1079,50 @@ function RecentDrawer:onClose()
     return self:onDismissRecentDrawer()
 end
 
+-- One app in the drawer: the same large logo as on the home screen.
+local DrawerTile = InputContainer:extend{ app = nil, width = 0, height = 0, icon_size = 0, callback = nil }
+
+function DrawerTile:init()
+    self.dimen = Geom:new{ w = self.width, h = self.height }
+    local app, size = self.app, self.icon_size
+    local builtin = { ["system:library"] = "file_manager", ["system:menu"] = "settings",
+        ["system:history"] = "analog_clock", ["system:exit"] = "power" }
+    local kind = app.logo or builtin[app.id]
+    local icon = kind and DAppLogo:new{ kind = kind, size = math.floor(size * .66), ink = PALETTE.on_surface, app_logo = true }
+        or TextWidget:new{ text = (app.symbol or app.title or "?"):sub(1, 1):upper(),
+            face = Font:getFace("cfont", math.floor(size * .32)), fgcolor = PALETTE.on_surface, bold = true, padding = 0 }
+    local label = TextWidget:new{
+        text = tostring(app.title or ""), face = Font:getFace("smallinfofont", 13),
+        fgcolor = PALETTE.on_surface, max_width = self.width - scale(8), padding = 0,
+    }
+    local icon_dim = icon:getSize()
+    local left = math.floor((self.width - size) / 2)
+    self[1] = OverlapGroup:new{
+        dimen = self.dimen, allow_mirroring = false,
+        FrameContainer:new{
+            width = size, height = size, padding = 0, bordersize = math.max(1, scale(1)),
+            color = PALETTE.outline, radius = math.floor(size * .3), background = PALETTE.surface_variant,
+            emptySizedWidget(size, size), overlap_offset = { left, 0 },
+        },
+    }
+    icon.overlap_offset = { left + math.floor((size - icon_dim.w) / 2), math.floor((size - icon_dim.h) / 2) }
+    label.overlap_offset = { math.floor((self.width - label:getSize().w) / 2), size + scale(8) }
+    table.insert(self[1], icon)
+    table.insert(self[1], label)
+    self.ges_events = { TapDrawerTile = { GestureRange:new{ ges = "tap", range = self.dimen } } }
+end
+
+function DrawerTile:paintTo(bb, x, y)
+    local range = self.ges_events.TapDrawerTile[1].range
+    range.x, range.y, range.w, range.h = x, y, self.width, self.height
+    return InputContainer.paintTo(self, bb, x, y)
+end
+
+function DrawerTile:onTapDrawerTile()
+    if self.callback then self.callback() end
+    return true
+end
+
 function AllAppsDrawer:_apps()
     local appdock = self.manager and self.manager.appdock
     local list = {}
@@ -971,7 +1167,11 @@ function AllAppsDrawer:build()
     local outer_margin, inner_margin, gap = scale(12), scale(16), scale(8)
     local sheet_width = width - 2 * outer_margin
     local sheet_top = scale(30)
-    local sheet_height = height - sheet_top - outer_margin
+    local tabs_ok, Tabs = pcall(requireAppDockModule, "appdock_tabbar")
+    local appdock = self.manager.appdock
+    local tab_bar = tabs_ok and self.launch_home ~= nil and self.launch_home == appdock._home_screen
+        and Tabs.enabled(appdock)
+    local sheet_height = height - sheet_top - outer_margin - (tab_bar and Tabs.height() or 0)
     self.sheet_x, self.sheet_y, self.sheet_width, self.sheet_height = outer_margin, sheet_top, sheet_width, sheet_height
 
     local sheet = OverlapGroup:new{
@@ -991,12 +1191,20 @@ function AllAppsDrawer:build()
         overlap_offset = { math.floor((sheet_width - handle_width) / 2), scale(8) },
     })
 
+    local de = appdock.settings.language == "de"
+    table.insert(sheet, TextWidget:new{
+        text = de and "Alle Apps" or "All apps", face = Font:getFace("cfont", 24),
+        fgcolor = PALETTE.on_surface, bold = true, padding = 0,
+        overlap_offset = { inner_margin + scale(4), scale(24) },
+    })
+
     -- Search field: a tap opens the AppDock keyboard dialog.
-    local search_y, search_height = scale(24), scale(44)
+    local search_y, search_height = scale(66), scale(46)
     local clear_width = (self.query ~= "") and scale(44) or 0
     local search_width = sheet_width - 2 * inner_margin - (clear_width > 0 and (clear_width + gap) or 0)
     table.insert(sheet, ActionChip:new{
-        title = self.query ~= "" and self.query or _("Find apps"),
+        title = self.query ~= "" and self.query or (de and "Apps suchen" or "Find apps"),
+        symbol = "⌕",
         width = search_width, height = search_height,
         background = PALETTE.surface_variant,
         foreground = self.query ~= "" and PALETTE.on_surface or PALETTE.on_variant,
@@ -1017,11 +1225,10 @@ function AllAppsDrawer:build()
     local grid_top = search_y + search_height + scale(16)
     local grid_bottom = sheet_height - footer_height - inner_margin - gap
     local grid_width = sheet_width - 2 * inner_margin
-    local columns = math.max(3, math.min(6, math.floor(grid_width / scale(104))))
+    local columns = math.max(3, math.min(5, math.floor(grid_width / scale(112))))
     local cell_width = math.floor(grid_width / columns)
-    local icon_size = math.max(scale(40), math.min(scale(60), cell_width - scale(26)))
-    local label_height = scale(18)
-    local cell_height = icon_size + label_height + scale(18)
+    local icon_size = math.max(scale(48), math.min(scale(82), cell_width - scale(24)))
+    local cell_height = icon_size + scale(48)
     local rows = math.max(1, math.floor((grid_bottom - grid_top) / cell_height))
     local per_page = rows * columns
 
@@ -1045,28 +1252,15 @@ function AllAppsDrawer:build()
         local column, row = (slot - 1) % columns, math.floor((slot - 1) / columns)
         local cell_x = inner_margin + column * cell_width
         local cell_y = grid_top + row * cell_height
-        local tone_primary = (first + slot) % 2 == 1
-        table.insert(sheet, ActionChip:new{
-            title = "",
-            symbol = (app.symbol or app.title or "?"):sub(1, 1):upper(),
-            logo = app.logo,
-            width = icon_size, height = icon_size,
-            background = tone_primary and PALETTE.primary or PALETTE.secondary,
-            foreground = tone_primary and PALETTE.on_primary or PALETTE.on_secondary,
+        table.insert(sheet, DrawerTile:new{
+            app = app, width = cell_width, height = cell_height, icon_size = icon_size,
             callback = function() self:launch(app) end,
-            overlap_offset = { cell_x + math.floor((cell_width - icon_size) / 2), cell_y },
+            overlap_offset = { cell_x, cell_y },
         })
-        local label = Theme.fitLabel(app.title or "", cell_width - scale(6), scale(10), 0)
-        local label_widget = TextWidget:new{
-            text = label, face = Font:getFace("smallinfofont", scale(10)),
-            fgcolor = PALETTE.on_surface, bold = true, max_width = cell_width - scale(6), padding = 0,
-        }
-        local label_w = label_widget:getSize().w
-        label_widget.overlap_offset = { cell_x + math.floor((cell_width - label_w) / 2), cell_y + icon_size + scale(6) }
-        table.insert(sheet, label_widget)
     end
 
     -- Footer: previous / page indicator / next.
+    if pages > 1 then
     local footer_y = sheet_height - footer_height - inner_margin
     local nav_width = scale(84)
     table.insert(sheet, ActionChip:new{
@@ -1092,6 +1286,7 @@ function AllAppsDrawer:build()
         callback = function() self:goToPage(self.page + 1) end,
         overlap_offset = { sheet_width - inner_margin - nav_width, footer_y },
     })
+    end
 
     sheet.overlap_offset = { self.sheet_x, self.sheet_y }
     self.sheet_layer = sheet
@@ -1107,6 +1302,11 @@ function AllAppsDrawer:build()
         end),
         sheet,
     }
+    if tab_bar then
+        local bar = Tabs.widget(appdock, "apps", width, self)
+        bar.overlap_offset = { 0, height - Tabs.height() }
+        table.insert(self[1], bar)
+    end
 end
 
 function AllAppsDrawer:rebuildSheet()
@@ -1360,16 +1560,18 @@ end
 
 function SettingsRow:init()
     self.dimen = Geom:new{ w = self.width, h = self.height }
-    local is_toggle = self.toggle == true and self.show_state ~= false
+    local indicator = self.indicator
+    local is_toggle = self.toggle == true and self.show_state ~= false and not indicator
     local pad = scale(20)
     local track_w, track_h = scale(52), scale(30)
-    local trailing_width = is_toggle and (track_w + scale(18)) or scale(8)
+    local mark_size = scale(26)
+    local trailing_width = is_toggle and (track_w + scale(18)) or (indicator and (mark_size + scale(26)) or scale(8))
     local text_x = pad
     local title_size = Theme.adjustText(ACTIVE_APPDOCK, math.max(scale(11), math.min(scale(16), math.floor(self.height * .30))), scale(9))
     local detail_size = Theme.adjustText(ACTIVE_APPDOCK, math.max(scale(9), math.min(scale(13), math.floor(self.height * .22))), scale(7))
     local available = math.max(scale(18), self.width - text_x - trailing_width - scale(8))
     local value
-    if not is_toggle and type(self.value) == "string" and self.value ~= "" then
+    if not is_toggle and not indicator and type(self.value) == "string" and self.value ~= "" then
         value = TextWidget:new{ text = Theme.fitLabel(self.value, math.floor(available * .4), detail_size, 0), face = Font:getFace("smallinfofont", detail_size), fgcolor = SP.on_variant, bold = true, max_width = math.floor(available * .4), padding = 0 }
     end
     local text_width = math.max(scale(18), available - (value and (value:getSize().w + scale(10)) or 0))
@@ -1394,6 +1596,36 @@ function SettingsRow:init()
         local thumb_x = on and (track_x + track_w - thumb_size - scale(3)) or (track_x + scale(8))
         table.insert(entries, { widget = track, x = track_x, y = math.floor((self.height - track_h) / 2) })
         table.insert(entries, { widget = thumb, x = thumb_x, y = math.floor((self.height - thumb_size) / 2) })
+        self._switch = { on = on, track_x = track_x, track_y = math.floor((self.height - track_h) / 2), track_w = track_w, track_h = track_h }
+    elseif indicator then
+        local checked = self.checked == true
+        local ring = math.max(2, scale(2))
+        local mark_x = self.width - mark_size - scale(20)
+        local mark_y = math.floor((self.height - mark_size) / 2)
+        if indicator == "radio" then
+            local outer = FrameContainer:new{ width = mark_size, height = mark_size, padding = 0, bordersize = ring,
+                color = checked and SP.primary or SP.outline, radius = math.floor(mark_size / 2), background = SP.background,
+                emptySizedWidget(mark_size - ring * 2, mark_size - ring * 2) }
+            table.insert(entries, { widget = outer, x = mark_x, y = mark_y })
+            if checked then
+                local dot = math.floor(mark_size * .5)
+                table.insert(entries, { widget = FrameContainer:new{ width = dot, height = dot, padding = 0, bordersize = 0,
+                    radius = math.floor(dot / 2), background = SP.primary, emptySizedWidget(dot, dot) },
+                    x = mark_x + math.floor((mark_size - dot) / 2), y = mark_y + math.floor((mark_size - dot) / 2) })
+            end
+        else
+            local box = FrameContainer:new{ width = mark_size, height = mark_size, padding = 0, bordersize = checked and 0 or ring,
+                color = SP.outline, radius = scale(6), background = checked and SP.primary or SP.background,
+                emptySizedWidget(mark_size - (checked and 0 or ring * 2), mark_size - (checked and 0 or ring * 2)) }
+            table.insert(entries, { widget = box, x = mark_x, y = mark_y })
+            if checked then
+                local tick = TextWidget:new{ text = "✓", face = Font:getFace("cfont", math.floor(mark_size * .8)),
+                    fgcolor = SP.on_primary, bold = true, padding = 0 }
+                local tick_size = tick:getSize()
+                table.insert(entries, { widget = tick, x = mark_x + math.floor((mark_size - tick_size.w) / 2),
+                    y = mark_y + math.floor((mark_size - tick_size.h) / 2) })
+            end
+        end
     elseif value then
         table.insert(entries, { widget = value, x = self.width - scale(20) - value:getSize().w, y = math.floor((self.height - value:getSize().h) / 2) })
     end
@@ -1417,10 +1649,108 @@ end
 function SettingsRow:paintTo(bb, x, y)
     local range = self.ges_events.TapDAppSetting[1].range
     range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h
+    self._abs_x, self._abs_y = x, y
     return InputContainer.paintTo(self, bb, x, y)
 end
 
+-- Switch animation: the thumb slides (and grows/shrinks) between its two
+-- positions in a few frames. Frames are drawn straight into the screen
+-- buffer inside the track only and refreshed with a tiny "fast" refresh, so
+-- nothing else on the page is repainted. The real callback (which flips the
+-- setting and rebuilds the page) runs when the thumb has arrived.
+local SWITCH_FRAMES = { 0.2, 0.45, 0.72, 1 }
+function SettingsRow:_animateSwitch(done)
+    local sw = self._switch
+    local settings = ACTIVE_APPDOCK and ACTIVE_APPDOCK.settings
+    if not sw or not self._abs_x or not Screen.bb or self._sw_busy
+        or (type(settings) == "table" and (settings.animations == false or settings.power_saving == true)) then
+        return false
+    end
+    local ok_anim, AnimModule = pcall(require, "appdock_anim")
+    if ok_anim and type(AnimModule) == "table" and AnimModule._busy then return false end
+    local on_from, on_to = sw.on, not sw.on
+    local tx, ty = self._abs_x + sw.track_x, self._abs_y + sw.track_y
+    local tw, th = sw.track_w, sw.track_h
+    local big, small = th - scale(6), scale(14)
+    local function thumbRect(on)
+        if on then return tx + tw - big - scale(3), big end
+        return tx + scale(8), small
+    end
+    local fx, fsize = thumbRect(on_from)
+    local ex, esize = thumbRect(on_to)
+    local region = Geom:new{ x = tx - 1, y = ty - 1, w = tw + 2, h = th + 2 }
+    local function drawFrame(t)
+        local e = 1 - (1 - t) ^ 3
+        local on = (t >= 0.5) and on_to or on_from
+        local border = on and 0 or math.max(2, scale(2))
+        local track = FrameContainer:new{ width = tw, height = th, padding = 0, bordersize = border, color = SP.outline,
+            radius = math.floor(th / 2), background = on and SP.primary or SP.background, emptySizedWidget(tw - border * 2, th - border * 2) }
+        track:paintTo(Screen.bb, tx, ty)
+        local size = math.floor(fsize + (esize - fsize) * e + .5)
+        -- keep the thumb centred on its travel line
+        local cx_from, cx_to = fx + fsize / 2, ex + esize / 2
+        local cx = cx_from + (cx_to - cx_from) * e
+        local x = math.floor(cx - size / 2 + .5)
+        local thumb = FrameContainer:new{ width = size, height = size, padding = 0, bordersize = 0, radius = math.floor(size / 2),
+            background = on and SP.on_primary or SP.outline, emptySizedWidget(size, size) }
+        thumb:paintTo(Screen.bb, x, ty + math.floor((th - size) / 2))
+    end
+    self._sw_busy = true
+    local index = 0
+    local function step()
+        index = index + 1
+        local good = pcall(function()
+            drawFrame(SWITCH_FRAMES[index])
+            UIManager:setDirty(nil, "fast", region)
+            if UIManager.forceRePaint then UIManager:forceRePaint() end
+        end)
+        if not good or index >= #SWITCH_FRAMES then
+            self._sw_busy = false
+            if done then done() end
+        else
+            UIManager:scheduleIn(0.022, step)
+        end
+    end
+    step()
+    return true
+end
+
 function SettingsRow:onTapDAppSetting()
+    if not self.callback then return true end
+    if self._sw_busy then return true end
+    if self._switch and self:_animateSwitch(function()
+        if self.callback then self.callback() end
+        -- If the callback did not rebuild the page, show the real state again.
+        UIManager:scheduleIn(0.05, function()
+            pcall(UIManager.setDirty, UIManager, "all", "ui", Geom:new{ x = self._abs_x or 0, y = self._abs_y or 0, w = self.dimen.w, h = self.dimen.h })
+        end)
+    end) then
+        return true
+    end
+    self.callback()
+    return true
+end
+
+function SettingsBackButton:init()
+    self.dimen = Geom:new{ w = self.width, h = self.height }
+    local label = TextWidget:new{
+        text = "‹", face = Font:getFace("cfont", Theme.adjustText(ACTIVE_APPDOCK, scale(34), scale(22))),
+        fgcolor = SP.title, bold = true, padding = 0,
+    }
+    local size = label:getSize()
+    self[1] = Layout.FixedStack:new{ width = self.width, height = self.height, entries = {
+        { widget = label, x = math.floor((self.width - size.w) / 2), y = math.floor((self.height - size.h) / 2) },
+    } }
+    self.ges_events = { TapSettingsBack = { GestureRange:new{ ges = "tap", range = self.dimen } } }
+end
+
+function SettingsBackButton:paintTo(bb, x, y)
+    local range = self.ges_events.TapSettingsBack[1].range
+    range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h
+    return InputContainer.paintTo(self, bb, x, y)
+end
+
+function SettingsBackButton:onTapSettingsBack()
     if self.callback then self.callback() end
     return true
 end
@@ -1455,6 +1785,10 @@ function ClockFace:paintTo(bb, x, y)
     bb:paintRect(cx - scale(3), cy - scale(3), scale(6), scale(6), PALETTE.on_surface)
 end
 
+local function isReservedDAppId(id)
+    return type(id) == "string" and id:lower() == "dguard"
+end
+
 function DAppManager:new(appdock)
     applyTheme(appdock)
     if AppDockKeyboard and AppDockKeyboard.setLanguage and appdock and appdock.getKeyboardLanguage then
@@ -1470,7 +1804,22 @@ function DAppManager:new(appdock)
         youtube_shorts = function() return require("appdock_youtube_shorts"):new(appdock) end,
         youtube_music = function() return require("appdock_ytmusic"):new(appdock) end,
         draw = function() return require("appdock_draw"):new() end,
+        reddit = function() return require("appdock_reddit"):new() end,
+        gallery = function() return require("appdock_gallery"):new() end,
+        inkui_manager = function() return require("appdock_inkuimanager"):new() end,
+        music_player = function() return require("appdock_music"):new() end,
         doom = function() return require("appdock_doom") end,
+        blender = function() return require("appdock_blender") end,
+        dguard = function()
+            return require("appdock_dguard"):new(appdock, {
+                scale = scale, palette = PALETTE, Geom = Geom, Font = Font,
+                WidgetContainer = WidgetContainer, FrameContainer = FrameContainer,
+                OverlapGroup = OverlapGroup, TextWidget = TextWidget,
+                ScrollHtmlWidget = ScrollHtmlWidget, ActionChip = ActionChip,
+                UIManager = UIManager, _ = _,
+                emptySizedWidget = emptySizedWidget,
+            })
+        end,
         help = function()
             return require("appdock_help"):new({
             scale = scale, palette = PALETTE, Geom = Geom, Font = Font,
@@ -1522,6 +1871,13 @@ function DAppManager:_registerBuiltins()
         logo = "analog_clock",
         workspace_restore = true,
         buildPane = function(instance, context)
+            -- Uhr/Wecker/Timer-Modul; bei Fehler Fallback auf die einfache Uhr.
+            local ok, Clock = pcall(require, "appdock_clock")
+            if ok and Clock and Clock.buildPane then
+                local built, pane = pcall(Clock.buildPane, self, instance, context, { palette = PALETTE })
+                if built and pane then return pane end
+                logger.warn("AppDock: clock pane failed: " .. tostring(pane))
+            end
             return self:_buildClockPane(instance, context)
         end,
     }
@@ -1587,7 +1943,7 @@ function DAppManager:_registerBuiltins()
     self.definitions.dockai = {
         id = "dockai",
         title = _("DockAI"),
-        subtitle = _("AI chat powered by Groq, with daily and weekly limits"),
+        subtitle = _("AI chat with daily and weekly limits"),
         symbol = "AI",
         logo = "dockai",
         buildPane = function(instance, context)
@@ -1628,6 +1984,70 @@ function DAppManager:_registerBuiltins()
             end
         end,
     }
+    self.definitions.reddit = {
+        id = "reddit",
+        title = "Lemmy",
+        subtitle = _("Read communities, posts and comments"),
+        symbol = "R",
+        logo = "rss",
+        buildPane = function(instance, context)
+            return self.reddit:buildPane(instance, context)
+        end,
+        onClose = function(instance)
+            if self.reddit.cleanup then self.reddit:cleanup(instance) end
+        end,
+    }
+    self.definitions.music_player = {
+        id = "music_player",
+        title = _("Music"),
+        subtitle = _("Your music with covers, albums and playlists"),
+        symbol = "M",
+        logo = "music",
+        buildPane = function(instance, context)
+            return self.music_player:buildPane(instance, context)
+        end,
+        onBack = function(instance)
+            return self.music_player:onBack(instance) == true
+        end,
+        onClose = function(instance)
+            local player = rawget(self, "music_player")
+            if player and player.onClose then player:onClose(instance) end
+        end,
+    }
+    self.definitions.gallery = {
+        id = "gallery",
+        title = _("Gallery"),
+        subtitle = _("Photos in albums with slideshow and favorites"),
+        symbol = "G",
+        logo = "gallery",
+        buildPane = function(instance, context)
+            return self.gallery:buildPane(instance, context)
+        end,
+        onBack = function(instance)
+            return self.gallery:onBack(instance) == true
+        end,
+        onClose = function(instance)
+            local gallery = rawget(self, "gallery")
+            if gallery and gallery.onClose then gallery:onClose(instance) end
+        end,
+    }
+    self.definitions.inkui_manager = {
+        id = "inkui_manager",
+        title = _("InkUI Manager"),
+        subtitle = _("Themes, shapes, wallpaper, logo sets, glow and animations"),
+        symbol = "I",
+        logo = "inkui",
+        buildPane = function(instance, context)
+            return self.inkui_manager:buildPane(instance, context)
+        end,
+        onBack = function(instance)
+            return self.inkui_manager:onBack(instance) == true
+        end,
+        onClose = function(instance)
+            local mgr = rawget(self, "inkui_manager")
+            if mgr and mgr.onClose then mgr:onClose(instance) end
+        end,
+    }
     self.definitions.draw = {
         id = "draw",
         title = _("Draw"),
@@ -1656,6 +2076,32 @@ function DAppManager:_registerBuiltins()
             if self.doom and self.doom.close then self.doom.close() end
         end,
     }
+    self.definitions.blender = {
+        id = "blender",
+        title = _("Blender"),
+        subtitle = _("3D editor: objects, lights, animation, render"),
+        symbol = "B",
+        logo = "blender",
+        buildPane = function(instance, context)
+            return self.blender.buildPane(self.blender, instance, context)
+        end,
+        onClose = function()
+            if self.blender and self.blender.close then self.blender.close() end
+        end,
+    }
+    -- DGuard: system component (scanner and install gate). It is registered here,
+    -- never through the Store, and cannot be uninstalled or replaced.
+    self.definitions.dguard = {
+        id = "dguard",
+        title = _("DGuard"),
+        subtitle = _("Protection: scans apps, files and system"),
+        symbol = "G",
+        logo = "dguard",
+        system_component = true,
+        buildPane = function(instance, context)
+            return self.dguard:buildPane(instance, context)
+        end,
+    }
     self.definitions.settings = {
         id = "settings",
         title = _("Settings"),
@@ -1666,13 +2112,30 @@ function DAppManager:_registerBuiltins()
         buildPane = function(instance, context)
             return self:_buildSettingsPane(instance, context)
         end,
+        -- Back leaves an open settings sub page first (to its parent page).
+        onBack = function(instance)
+            -- InkUI: query -> sub page -> category -> "more" -> home, each with its transition.
+            local ok_module, InkSettings = pcall(requireAppDockModule, "appdock_inksettings")
+            if ok_module and type(InkSettings) == "table" and type(InkSettings.goBack) == "function" then
+                local ok_back, handled = pcall(InkSettings.goBack, self, instance)
+                if ok_back then return handled end
+            end
+            if instance and instance.settings_sub then
+                instance.settings_sub = instance.settings_sub.parent
+                return true
+            end
+            return false
+        end,
     }
 end
 
 function DAppManager:_loadStoredDApps()
     local installed = self.appdock.settings.store and self.appdock.settings.store.installed or {}
     for id, item in pairs(installed) do
-        if item and item.file then
+        if type(id) == "string" and isReservedDAppId(id) then
+            -- A Store entry must never replace a system component (DGuard).
+            logger.warn("AppDock: ignoring stored app with reserved id " .. id)
+        elseif item and item.file then
             if item.kind == "widget" then
                 self:loadStoreWidget(item.file, item.source_path, true, id)
             else
@@ -1691,6 +2154,9 @@ function DAppManager:inspectStoreWidget(file, expected_id)
     if definition.id:match("[^%w_%-]") or (expected_id and definition.id ~= expected_id) then
         return nil, _("The widget id is invalid.")
     end
+    if isReservedDAppId(definition.id) then
+        return nil, _("This id is reserved for a system component.")
+    end
     return definition
 end
 
@@ -1702,6 +2168,9 @@ function DAppManager:inspectStoreDApp(file, expected_id)
     end
     if definition.id:match("[^%w_%-]") or (expected_id and definition.id ~= expected_id) then
         return nil, _("The DApp id is invalid.")
+    end
+    if isReservedDAppId(definition.id) then
+        return nil, _("This id is reserved for a system component.")
     end
     return definition
 end
@@ -1992,6 +2461,7 @@ function DAppManager:removeGeneratedWidget(id)
 end
 
 function DAppManager:uninstallStoreWidget(id)
+    if isReservedDAppId(id) then return false, _("DGuard is a system component and cannot be uninstalled.") end
     local installed = self.appdock.settings.store and self.appdock.settings.store.installed or {}
     local record = installed[id]
     if not record or record.kind ~= "widget" or not record.file then return false, _("This store widget is not installed.") end
@@ -2016,6 +2486,7 @@ function DAppManager:getStoreDAppBySource(source_path)
 end
 
 function DAppManager:uninstallStoreDApp(id)
+    if isReservedDAppId(id) then return false, _("DGuard is a system component and cannot be uninstalled.") end
     local installed = self.appdock.settings.store and self.appdock.settings.store.installed or {}
     local record = installed[id]
     if not record or not record.file then return false, _("This DApp is not installed from the AppStore.") end
@@ -2257,6 +2728,15 @@ function DAppManager:_capturePluginWidget(instance, context, widget)
 end
 
 function DAppManager:_runPluginWidgetBridge(instance, context, callback, ...)
+    local session = instance.plugin_session
+    if session then
+        -- The plugin runs inside its session: UIManager calls made by the plugin (now or later,
+        -- e.g. from timers) are routed by appdock_pluginhost. Dialogs are captured through
+        -- session.capture, full-screen widgets are embedded in the window.
+        local ok, accepted, reason = session:call(callback, ...)
+        if instance.plugin_overlay and context and context.requestRebuild then context.requestRebuild("ui") end
+        return ok, accepted, reason
+    end
     local original_show, original_close = UIManager.show, UIManager.close
     local captured = false
     UIManager.show = function(ui_manager, widget)
@@ -2484,7 +2964,59 @@ function DAppManager:_showPluginHostMenu(instance, context, items, title)
     self:_setPluginOverlay(instance, context, { kind = "actions", title = title, actions = actions, page = 1 })
 end
 
+-- One PluginHost session per opened plugin window (false = unavailable, use the plain bridge).
+function DAppManager:_pluginSession(instance)
+    if instance.plugin_session ~= nil then return instance.plugin_session or nil end
+    local plugin_app = instance.definition.plugin_app or {}
+    local loaded, PluginHost = pcall(require, "appdock_pluginhost")
+    if not loaded or type(plugin_app.path) ~= "string" or plugin_app.path == "" then
+        instance.plugin_session = false
+        return nil
+    end
+    local session
+    session = PluginHost.newSession{
+        dir = plugin_app.path,
+        visible = function()
+            local host = self.active_host
+            if not host or host._closed then return false end
+            for _, id in ipairs(host.dapp_ids or { host.dapp_id }) do
+                if id == instance.id then return true end
+            end
+            return false
+        end,
+        capture = function(widget) return self:_capturePluginWidget(instance, nil, widget) end,
+        release = function(widget)
+            if instance.plugin_captured_widgets and instance.plugin_captured_widgets[widget] then
+                instance.plugin_captured_widgets[widget] = nil
+                if instance.plugin_overlay and instance.plugin_overlay.widget == widget then instance.plugin_overlay = nil end
+                session:notifyChange()
+                return true
+            end
+            return false
+        end,
+    }
+    instance.plugin_session = session
+    return session
+end
+
 function DAppManager:_buildPluginHostPane(instance, context)
+    local session = self:_pluginSession(instance)
+    if not session then return self:_buildPluginHostPaneInner(instance, context) end
+    local beta = self.appdock.settings.beta or {}
+    session:bindPane(context, beta.plugin_theme_colors ~= false)
+    session.building = true
+    local ok, pane = pcall(self._buildPluginHostPaneInner, self, instance, context)
+    session.building = false
+    if not ok then error(pane, 0) end
+    local viewport = session:newViewport(pane, { w = context.dimen.w, h = context.dimen.h })
+    viewport.plugin_host_layout = pane.plugin_host_layout
+    viewport.onDeactivate = function() if type(pane.onDeactivate) == "function" then return pane:onDeactivate() end end
+    return viewport
+end
+
+local GUARD_WORDS = { clean = "OK", info = "OK", notice = "notices", suspicious = "warning", dangerous = "threat" }
+
+function DAppManager:_buildPluginHostPaneInner(instance, context)
     local width, height = context.dimen.w, context.dimen.h
     local plugin_app = instance.definition.plugin_app or {}
     local actions = plugin_app.actions or {}
@@ -2514,7 +3046,11 @@ function DAppManager:_buildPluginHostPane(instance, context)
         dimen = context.dimen,
         allow_mirroring = false,
         TextWidget:new{ text = plugin_app.title or instance.definition.title, face = Font:getFace("cfont", scale(21)), fgcolor = PALETTE.on_surface, bold = true, max_width = width - scale(36), overlap_offset = { scale(18), scale(18) } },
-        TextWidget:new{ text = _("Plugin host · Beta · Split screen unavailable"), face = Font:getFace("smallinfofont", scale(11)), fgcolor = PALETTE.on_variant, max_width = width - scale(36), overlap_offset = { scale(18), scale(48) } },
+        TextWidget:new{ text = (function()
+            local guard = instance.definition.plugin_app and instance.definition.plugin_app.guard
+            if type(guard) ~= "table" or guard.scanned == false then return _("Plugin host · Beta · Split screen unavailable") end
+            return string.format(_("Plugin host · Beta · DGuard: %s"), _(GUARD_WORDS[guard.level] or "OK"))
+        end)(), face = Font:getFace("smallinfofont", scale(11)), fgcolor = PALETTE.on_variant, max_width = width - scale(36), overlap_offset = { scale(18), scale(48) } },
         TextWidget:new{ text = _("Choose a plugin action. Compatible plugins may send local AppDock notifications through the host context."), face = Font:getFace("smallinfofont", scale(11)), fgcolor = PALETTE.on_variant, max_width = width - scale(36), overlap_offset = { scale(18), scale(68) } },
     }
     local shown_count = math.min(#actions, 5)
@@ -2561,7 +3097,34 @@ function DAppManager:activatePlugin(plugin_app, home)
         can_split = false,
         plugin_app = plugin_app,
         buildPane = function(host_instance, host_context) return self:_buildPluginHostPane(host_instance, host_context) end,
+        -- Back closes the plugin's top window first, then the app.
+        onBack = function(host_instance)
+            local session = host_instance.plugin_session
+            if session and session:hasWindows() then return session:closeTop() end
+            return false
+        end,
+        onClose = function(host_instance)
+            local session = host_instance.plugin_session
+            if session then pcall(session.destroy, session) end
+            host_instance.plugin_session = nil
+        end,
     }
+    local ok_host, PluginHost = pcall(require, "appdock_pluginhost")
+    if ok_host then
+        -- DGuard scans the plugin's code before its window opens (cached per plugin version).
+        PluginHost.prepareLaunch(self.appdock, plugin_app, {
+            on_allow = function(summary)
+                plugin_app.guard = summary
+                self:_openPluginHost(id, plugin_app, home)
+            end,
+            on_deny = function() self.plugin_definitions[id] = nil end,
+        })
+        return true
+    end
+    return self:_openPluginHost(id, plugin_app, home)
+end
+
+function DAppManager:_openPluginHost(id, plugin_app, home)
     self:activate(id, home)
     if #plugin_app.actions == 1 then
         local single_action = plugin_app.actions[1]
@@ -2613,6 +3176,7 @@ function DAppManager:_newContext(host, instance, assigned_dimen)
                 if UIManager.forceRePaint then UIManager:forceRePaint() end
             end
         end,
+        appdock = self.appdock,
         requestRebuild = function(refreshtype)
             if self.active_host == host and not host._closed then
                 local rebuilt
@@ -2927,10 +3491,36 @@ function DAppManager:showWindowStartMenu(host)
     return true
 end
 
+-- Opening a DApp builds its pane synchronously, and the first open also parses
+-- the app's Lua module. Apps that turned out to be slow (or were never opened
+-- yet) get the AppDock loading dialog first, so the screen never just freezes.
+local SLOW_OPEN_SECONDS = 0.35
+local INSTANT_DAPPS = { analog_clock = true, help = true }
+
 function DAppManager:activate(id, home)
     local instance = self:_instanceFor(id)
     if not instance then return false end
+    if self._activating then return true end
     if not self:_authorizeLaunch(id, function() self:activate(id, home) end) then return false end
+    self._open_cost = self._open_cost or {}
+    local cost = self._open_cost[id]
+    if not INSTANT_DAPPS[id] and (cost == nil or cost > SLOW_OPEN_SECONDS) then
+        local ok_smooth, Smooth = pcall(require, "appdock_smooth")
+        if ok_smooth and Smooth and Smooth.busy then
+            local title = instance.definition and instance.definition.title
+            local text = title and (_("Opening") .. " " .. tostring(title) .. "…") or (_("Loading") .. "…")
+            self._activating = true
+            Smooth.busy(text, function() return self:_activateNow(id, home, instance) end,
+                function() self._activating = nil end)
+            return true
+        end
+    end
+    return self:_activateNow(id, home, instance)
+end
+
+function DAppManager:_activateNow(id, home, instance)
+    local ok_time, time = pcall(require, "ui/time")
+    local t0 = ok_time and time.now and time.now() or nil
     if home then UIManager:close(home) end
     if self.active_host then UIManager:close(self.active_host) end
     self.active_id = id
@@ -2942,7 +3532,23 @@ function DAppManager:activate(id, home)
     local host = DAppHost:new{ manager = self, dapp_id = id, dapp_ids = { id }, split = false }
     self.active_host = host
     UIManager:show(host)
-    UIManager:nextTick(function() UIManager:setDirty(host, "ui"); if UIManager.forceRePaint then UIManager:forceRePaint() end end)
+    -- Every launch route ends here, so play time is counted for all of them.
+    pcall(function()
+        if require("appdock_gameshub").isGame(self.appdock, "dapp:" .. id) then
+            require("appdock_gamestats").watch(self.appdock, id)
+        end
+    end)
+    UIManager:nextTick(function()
+        UIManager:setDirty(host, "ui")
+        if UIManager.forceRePaint then UIManager:forceRePaint() end
+        if t0 then
+            local ok_cost, seconds = pcall(function() return time.to_s(time.since(t0)) end)
+            if ok_cost and type(seconds) == "number" then
+                self._open_cost = self._open_cost or {}
+                self._open_cost[id] = seconds
+            end
+        end
+    end)
     return true
 end
 
@@ -3255,8 +3861,34 @@ function DAppManager:showAllApps(source, launch_home, dismiss)
 end
 
 function DAppManager:showHomeFromHost(host)
-    UIManager:close(host)
-    UIManager:nextTick(function() self.appdock:showHome(true) end)
+    local function go()
+        UIManager:close(host)
+        UIManager:nextTick(function() self.appdock:showHome(true) end)
+    end
+    local ok, Anim = pcall(require, "appdock_anim")
+    if not ok or not Anim.enabled(self.appdock) then return go() end
+    -- The app shrinks away first; its last frame stays visible while the
+    -- homescreen is being built, which hides the loading time.
+    local rect = Anim.screenRect()
+    local app = Anim.capture(rect)
+    if not app then return go() end
+    local Blitbuffer = require("ffi/blitbuffer")
+    Anim.run{
+        region = rect, frames = 5, ease = Anim.easeOut,
+        draw = function(bb, t)
+            local k = 1 - 0.72 * t
+            local w, h = math.floor(rect.w * k), math.floor(rect.h * k)
+            local small = app.bb:scale(w, h)
+            local x, y = math.floor((rect.w - w) / 2), math.floor((rect.h - h) * (0.5 + 0.3 * t))
+            bb:paintRect(0, 0, rect.w, rect.h, Blitbuffer.COLOR_WHITE)
+            bb:blitFrom(small, x, y, 0, 0, w, h)
+            bb:paintBorder(x, y, w, h, 3, Blitbuffer.COLOR_BLACK)
+            small:free()
+        end,
+        done = go,
+        close_refresh = false,
+        cleanup = function() Anim.free(app) end,
+    }
 end
 
 function DAppManager:showRecentsFromHost(host)
@@ -3321,28 +3953,21 @@ function DAppManager:showBluetoothSettings()
     end
 end
 function DAppManager:showVolumeSettings()
-    local current = tonumber(self.appdock.settings.volume_percent) or 100
-    local dialog
-    local function choose(value)
-        value = math.max(0, math.min(100, value))
-        self.appdock.settings.volume_percent = value
-        if self.appdock._saveSettings then self.appdock:_saveSettings() end
-        -- KOReader versions expose different audio backends; broadcast the
-        -- standard event and retain the value for backends that restore it.
-        pcall(function() UIManager:broadcastEvent(Event:new("SetVolume", value)) end)
-        UIManager:close(dialog)
-        self:showSettingsNotice(string.format(_("Lautstärke: %d%%"), value))
+    local ok, Volume = pcall(require, "appdock_volume")
+    if not ok or not Volume or not Volume.showDialog then
+        self:showSettingsNotice(_("Volume control is unavailable on this device."))
+        return
     end
-    local buttons = {}
-    for value=0,100,10 do
-        buttons[#buttons+1] = { { text = string.format("%d%%", value) .. (value == current and " ✓" or ""), callback = function() choose(value) end } }
-    end
-    buttons[#buttons+1] = { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{ title = _("Volume") .. "\n" .. string.format(_("Current: %d%%"), current), buttons = buttons, rows_per_page = { 6, 8 } }
-    UIManager:show(dialog)
+    Volume.load(self.appdock.settings.volume_percent)
+    -- Volume.set applies the level to Bluetooth/ALSA/GStreamer and persists it
+    -- through the hook installed in main.lua.
+    Volume.showDialog()
 end
 function DAppManager:showRefreshSettings()
     UIManager:show(RefreshIntervalDialog:new{ appdock = self.appdock })
+end
+function DAppManager:showScreenDpi()
+    UIManager:show(ScreenDpiDialog:new{ appdock = self.appdock })
 end
 function DAppManager:showFrontlightSettings()
     UIManager:broadcastEvent(Event:new("ShowFlDialog"))
@@ -3725,27 +4350,97 @@ function DAppManager:getIntegrityStatus()
     }
 end
 
-function DAppManager:showAccessibilityEditor(instance, context)
-    local current = self.appdock.settings.accessibility or { text_scale = 1, high_contrast = false }
-    local dialog
-    local function choose(changes)
-        if self.appdock:setAccessibility(changes) then
-            UIManager:close(dialog)
-            context.requestRebuild("ui")
+
+-- Settings sub pages -----------------------------------------------------
+-- Choices with radio buttons / checkboxes open as their own settings page in
+-- the content area (with a back arrow) instead of an AppDock dialog.
+-- page = { title, parent = <page>, note = <text>, rows = function() -> rows }
+-- Rows are rebuilt on every rebuild, so they always show the current state.
+local function pageRadio(title, subtitle, checked, callback, section)
+    return { title = title, subtitle = subtitle, indicator = "radio", checked = checked == true,
+        show_state = false, callback = callback, section = section }
+end
+
+local function pageCheck(title, subtitle, checked, callback, section, disabled)
+    return { title = title, subtitle = subtitle, indicator = "check", checked = checked == true,
+        show_state = false, callback = (not disabled) and callback or nil, section = section }
+end
+
+local function pageAction(title, subtitle, callback, section, value)
+    return { title = title, subtitle = subtitle, value = value, show_state = false, callback = callback, section = section }
+end
+
+function DAppManager:openSettingsPage(instance, context, page)
+    instance = instance or self._settings_instance
+    context = context or self._settings_context
+    if not instance or type(page) ~= "table" then return false end
+    -- InkUI: the new page slides in (dithered) instead of just replacing the old one.
+    if context and context.dimen then
+        local ok_module, InkSettings = pcall(requireAppDockModule, "appdock_inksettings")
+        if ok_module and type(InkSettings) == "table" and type(InkSettings.openPage) == "function" then
+            local ok_open, handled = pcall(InkSettings.openPage, self, instance, context, page)
+            if ok_open and handled then return true end
         end
     end
-    dialog = ButtonDialog:new{
-        title = _("Accessibility") .. "\n" .. string.format(_("Text size: %d%% · contrast: %s"), math.floor((current.text_scale or 1) * 100 + .5), current.high_contrast and _("high") or _("standard")),
-        buttons = {
-            { { text = "50%", callback = function() choose({ text_scale = .5 }) end }, { text = "75%", callback = function() choose({ text_scale = .75 }) end }, { text = "90%", callback = function() choose({ text_scale = .9 }) end } },
-            { { text = "100%", callback = function() choose({ text_scale = 1 }) end }, { text = "115%", callback = function() choose({ text_scale = 1.15 }) end }, { text = "130%", callback = function() choose({ text_scale = 1.3 }) end } },
-            { { text = "150%", callback = function() choose({ text_scale = 1.5 }) end } },
-            { { text = current.high_contrast and _("Use standard contrast") or _("Use high contrast"), callback = function() choose({ high_contrast = not current.high_contrast }) end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
-        },
-    }
-    UIManager:show(dialog)
+    instance.settings_sub = page
+    instance.settings_query = nil
+    if context and context.requestRebuild then context.requestRebuild("ui") end
+    return true
 end
+
+function DAppManager:closeSettingsPage(instance, context)
+    instance = instance or self._settings_instance
+    context = context or self._settings_context
+    if not instance then return false end
+    instance.settings_sub = instance.settings_sub and instance.settings_sub.parent or nil
+    if context and context.requestRebuild then context.requestRebuild("ui") end
+    return true
+end
+
+-- Single choice page for other modules (Features, Homescreen type, DockAI):
+-- options = { { id, text, checked } }. Returns false when the Settings app is
+-- not open, so the caller can fall back to its own dialog.
+function DAppManager:showChoicePage(title, options, on_pick)
+    if not self._settings_instance then return false end
+    local selected
+    for _i, option in ipairs(options) do if option.checked then selected = option.id end end
+    return self:openSettingsPage(self._settings_instance, self._settings_context, {
+        title = title,
+        rows = function()
+            local rows = {}
+            for _i, option in ipairs(options) do
+                rows[#rows + 1] = pageRadio(option.text, option.subtitle, option.id == selected, function()
+                    selected = option.id
+                    on_pick(option.id)
+                end)
+            end
+            return rows
+        end,
+    })
+end
+
+function DAppManager:showAccessibilityEditor(instance, context)
+    local function choose(changes)
+        if self.appdock:setAccessibility(changes) then context.requestRebuild("ui") end
+    end
+    self:openSettingsPage(instance, context, {
+        title = _("Text & contrast"),
+        rows = function()
+            local current = self.appdock.settings.accessibility or { text_scale = 1, high_contrast = false }
+            local rows = {}
+            for _i, scale_value in ipairs({ .5, .75, .9, 1, 1.15, 1.3, 1.5 }) do
+                rows[#rows + 1] = pageRadio(string.format("%d%%", math.floor(scale_value * 100 + .5)), nil,
+                    math.abs((current.text_scale or 1) - scale_value) < 0.01,
+                    function() choose({ text_scale = scale_value }) end, _("Text size"))
+            end
+            rows[#rows + 1] = pageCheck(_("High contrast"), nil, current.high_contrast == true,
+                function() choose({ high_contrast = not (current.high_contrast == true) }) end, _("Contrast"))
+            return rows
+        end,
+    })
+end
+
+
 
 function DAppManager:showWorkspaceEditor(instance, context)
     local workspace = self.appdock.settings.workspace or { restore_enabled = false, session = nil }
@@ -3754,12 +4449,11 @@ function DAppManager:showWorkspaceEditor(instance, context)
     dialog = ButtonDialog:new{
         title = _("Local workspace") .. "\n" .. string.format(_("%d restorable local app(s)"), session_apps),
         buttons = {
-            { { text = workspace.restore_enabled and _("Disable and clear") or _("Enable restoration"), callback = function()
-                self.appdock:setWorkspaceRestoreEnabled(not workspace.restore_enabled)
-                UIManager:close(dialog)
+            { { checkbox = true, checked = workspace.restore_enabled == true, text = _("Restore open apps after restart"), callback = function(checked)
+                self.appdock:setWorkspaceRestoreEnabled(checked == true)
                 context.requestRebuild("ui")
             end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
+            { { text = _("Done"), callback = function() UIManager:close(dialog) end } },
         },
     }
     UIManager:show(dialog)
@@ -3822,143 +4516,136 @@ function DAppManager:showArrangementEditor(instance, context)
     UIManager:show(dialog)
 end
 
+
 function DAppManager:showThemeEditor(instance, context)
-    local dialog
-    local buttons = {}
-    local themes = Theme.getThemeList(self.appdock.settings)
-    local selected_id = Theme.resolveDefinition(self.appdock.settings)
-    for _i, theme in ipairs(themes) do
-        table.insert(buttons, {
-            {
-                text = (theme.id == selected_id and "✓ " or "") .. theme.title .. "  " .. theme.primary
-                    .. (theme.gradient and ("  · " .. _("gradient")) or ""),
-                callback = function()
-                    self.appdock:setTheme(theme.id)
-                    UIManager:close(dialog)
-                    context.requestRebuild("ui")
-                end,
-            },
-        })
-    end
-    table.insert(buttons, {
-        {
-            text = _("Create custom theme"),
-            callback = function()
-                UIManager:close(dialog)
-                self:showCustomThemeNameDialog(instance, context)
-            end,
-        },
-    })
-    dialog = ButtonDialog:new{
+    self:openSettingsPage(instance, context, {
         title = _("Color themes"),
-        buttons = buttons,
-        rows_per_page = { 5, 6, 7 },
-    }
-    UIManager:show(dialog)
+        rows = function()
+            local rows = {}
+            local selected_id = Theme.resolveDefinition(self.appdock.settings)
+            for _i, theme in ipairs(Theme.getThemeList(self.appdock.settings)) do
+                rows[#rows + 1] = pageRadio(theme.title .. "  " .. theme.primary
+                    .. (theme.gradient and ("  · " .. _("gradient")) or ""), nil, theme.id == selected_id, function()
+                        self.appdock:setTheme(theme.id)
+                        context.requestRebuild("ui")
+                    end, _("Themes"))
+            end
+            rows[#rows + 1] = pageAction(_("Create custom theme"), nil, function()
+                self:showCustomThemeNameDialog(instance, context)
+            end, _("Custom"))
+            return rows
+        end,
+    })
 end
 
+
 function DAppManager:showStoreDesignEditor(instance, context)
-    local design = self.appdock:getActiveDesign()
-    local installed = {}
-    for id, record in pairs((self.appdock.settings.design and self.appdock.settings.design.installed) or {}) do
-        if type(record) == "table" and type(record.title) == "string" then
-            installed[#installed + 1] = { id = id, title = record.title }
+    local function installedDesigns()
+        local installed = {}
+        for id, record in pairs((self.appdock.settings.design and self.appdock.settings.design.installed) or {}) do
+            if type(record) == "table" and type(record.title) == "string" then
+                installed[#installed + 1] = { id = id, title = record.title }
+            end
         end
+        table.sort(installed, function(left, right) return left.title:lower() < right.title:lower() end)
+        return installed
     end
-    table.sort(installed, function(left, right) return left.title:lower() < right.title:lower() end)
-    if not design and #installed == 0 then
+    if not self.appdock:getActiveDesign() and #installedDesigns() == 0 then
         self:showSettingsNotice(_("No Store design is active. Open AppStore → Category: Designs to browse available designs."))
         return
     end
-    local dialog
-    local buttons = {}
-    -- Downloaded designs can be switched here without Wi-Fi or a catalog refresh.
-    for _, item in ipairs(installed) do
-        local design_id = item.id
-        local active = design and design.id == design_id
-        buttons[#buttons + 1] = { { text = (active and "✓ " or "") .. item.title, callback = function()
-            self.appdock:setStoreDesignActive(design_id)
-            UIManager:close(dialog)
-            context.requestRebuild("ui")
-        end } }
-    end
-    if design then
-        buttons[#buttons + 1] = { { text = _("Use personal appearance"), callback = function()
-            self.appdock:setStoreDesignActive(nil)
-            UIManager:close(dialog)
-            context.requestRebuild("ui")
-        end } }
-    end
-    buttons[#buttons + 1] = { { text = design and _("Keep design") or _("Cancel"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{
-        title = design
-            and (_("Active Store design") .. "\n" .. design.title .. " · " .. (design.button_style == "3d" and _("3D buttons") or _("Rounded buttons")) .. " · " .. (design.logo_shape == "circle" and _("circle logos") or _("rounded logos")))
-            or _("Downloaded Store designs"),
-        buttons = buttons,
-        rows_per_page = { 5, 6, 7 },
-    }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, {
+        title = _("Store design"),
+        rows = function()
+            local design = self.appdock:getActiveDesign()
+            local rows = {}
+            -- Downloaded designs can be switched here without Wi-Fi or a catalog refresh.
+            for _i, item in ipairs(installedDesigns()) do
+                local design_id = item.id
+                rows[#rows + 1] = pageRadio(item.title, nil, design and design.id == design_id, function()
+                    self.appdock:setStoreDesignActive(design_id)
+                    context.requestRebuild("ui")
+                end, _("Downloaded Store designs"))
+            end
+            if design then
+                rows[#rows + 1] = pageAction(_("Use personal appearance"), nil, function()
+                    self.appdock:setStoreDesignActive(nil)
+                    context.requestRebuild("ui")
+                end, _("Active Store design"))
+            end
+            return rows
+        end,
+    })
 end
+
 
 function DAppManager:showLanguageSelector(context)
     local Language = require("ui/language")
-    local dialog
-    local current = G_reader_settings:readSetting("language") or "C"
     local function choose(locale)
-        UIManager:close(dialog)
+        local current = G_reader_settings:readSetting("language") or "C"
+        if self._settings_instance then self._settings_instance.settings_sub = nil end
         if current ~= locale then Language:changeLanguage(locale) end
+        if context and context.requestRebuild then context.requestRebuild("ui") end
     end
-    dialog = ButtonDialog:new{
+    self:openSettingsPage(self._settings_instance, context, {
         title = _("UI language"),
-        buttons = {
-            { { text = (current == "de" and "✓ " or "") .. _("German"), callback = function() choose("de") end },
-              { text = (current == "C" and "✓ " or "") .. _("English"), callback = function() choose("C") end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
-        },
-    }
-    UIManager:show(dialog)
+        rows = function()
+            local current = G_reader_settings:readSetting("language") or "C"
+            return {
+                pageRadio(_("German"), nil, current == "de", function() choose("de") end),
+                pageRadio(_("English"), nil, current == "C", function() choose("C") end),
+            }
+        end,
+    })
 end
 
+
 function DAppManager:showKeyboardLanguageSelector(context)
-    local dialog
-    local current = self.appdock and self.appdock.getKeyboardLanguage and self.appdock:getKeyboardLanguage() or "auto"
     local function choose(language)
-        UIManager:close(dialog)
         if self.appdock and self.appdock.setKeyboardLanguage then self.appdock:setKeyboardLanguage(language) end
         if context and context.requestRebuild then context.requestRebuild("ui") end
     end
-    dialog = ButtonDialog:new{
+    self:openSettingsPage(self._settings_instance, context, {
         title = _("Keyboard language"),
-        buttons = {
-            { { text = (current == "auto" and "✓ " or "") .. _("Automatic (UI language)"), callback = function() choose("auto") end } },
-            { { text = (current == "de" and "✓ " or "") .. _("German"), callback = function() choose("de") end },
-              { text = (current == "en" and "✓ " or "") .. _("English"), callback = function() choose("en") end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
-        },
-    }
-    UIManager:show(dialog)
+        rows = function()
+            local current = self.appdock and self.appdock.getKeyboardLanguage and self.appdock:getKeyboardLanguage() or "auto"
+            return {
+                pageRadio(_("Automatic (UI language)"), nil, current == "auto", function() choose("auto") end),
+                pageRadio(_("German"), nil, current == "de", function() choose("de") end),
+                pageRadio(_("English"), nil, current == "en", function() choose("en") end),
+            }
+        end,
+    })
 end
 
+
 function DAppManager:showLauncherLayout(instance, context)
-    local layout = self.appdock.settings.layout
-    local dialog
     local function choose(changes)
         self.appdock:setLauncherLayout(changes)
-        UIManager:close(dialog)
         context.requestRebuild("ui")
     end
-    dialog = ButtonDialog:new{
-        title = _("Launcher layout") .. "\n" .. string.format(_("Spacing: %d · Shape: %s · Search: %s · DuckDuckGo: %s"), layout.app_spacing, layout.logo_shape == "circle" and _("Circle") or _("Rounded Box"), layout.search_enabled and _("On") or _("Off"), layout.ddg_search ~= false and _("On") or _("Off")),
-        buttons = {
-            { { text = _("Compact spacing"), callback = function() choose({ app_spacing = 10 }) end }, { text = _("Comfortable spacing"), callback = function() choose({ app_spacing = 16 }) end } },
-            { { text = _("Wide spacing"), callback = function() choose({ app_spacing = 24 }) end }, { text = layout.logo_shape == "circle" and _("Use rounded boxes") or _("Use circles"), callback = function() choose({ logo_shape = layout.logo_shape == "circle" and "rounded" or "circle" }) end } },
-            { { text = layout.search_enabled and _("Disable app search") or _("Enable app search"), callback = function() choose({ search_enabled = not layout.search_enabled }) end } },
-            { { text = layout.ddg_search ~= false and _("Hide DuckDuckGo bar") or _("Show DuckDuckGo bar"), callback = function() choose({ ddg_search = layout.ddg_search == false }) end } },
-            { { text = _("Set spacing manually (Beta)"), callback = function() UIManager:close(dialog); self:showManualAppSpacingDialog(instance, context) end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
-        },
-    }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, {
+        title = _("Launcher layout"),
+        rows = function()
+            local layout = self.appdock.settings.layout
+            return {
+                pageRadio(_("Compact spacing"), nil, layout.app_spacing == 10, function() choose({ app_spacing = 10 }) end, _("Spacing")),
+                pageRadio(_("Comfortable spacing"), nil, layout.app_spacing == 16, function() choose({ app_spacing = 16 }) end, _("Spacing")),
+                pageRadio(_("Wide spacing"), nil, layout.app_spacing == 24, function() choose({ app_spacing = 24 }) end, _("Spacing")),
+                pageAction(_("Set spacing manually (Beta)"), string.format(_("Spacing: %d"), layout.app_spacing), function()
+                    self:showManualAppSpacingDialog(instance, context)
+                end, _("Spacing")),
+                pageRadio(_("Rounded Box"), nil, layout.logo_shape ~= "circle", function() choose({ logo_shape = "rounded" }) end, _("Shape")),
+                pageRadio(_("Circle"), nil, layout.logo_shape == "circle", function() choose({ logo_shape = "circle" }) end, _("Shape")),
+                pageCheck(_("Enable app search"), nil, layout.search_enabled == true, function()
+                    choose({ search_enabled = not layout.search_enabled })
+                end, _("Search")),
+                pageCheck(_("Show DuckDuckGo bar"), nil, layout.ddg_search ~= false, function()
+                    choose({ ddg_search = layout.ddg_search == false })
+                end, _("Search")),
+            }
+        end,
+    })
 end
 
 -- Card skins (9.7.0): pick a shape or a picture for app, info and widget cards.
@@ -3988,110 +4675,102 @@ function DAppManager:_skinSummary()
     return ok and text or _("Shapes and pictures for cards")
 end
 
+
 function DAppManager:showSkinEditor(instance, context)
     local Skin = require("appdock_skin")
-    local dialog
     local titles = SKIN_KIND_TITLES()
-    local buttons = {}
-    for _i, kind in ipairs(Skin.KINDS) do
-        buttons[#buttons + 1] = { { text = titles[kind] .. " · " .. skinKindLabel(self.appdock, kind), callback = function()
-            UIManager:close(dialog)
-            self:showSkinKindEditor(instance, context, kind)
-        end } }
-    end
-    local effects = (self.appdock.settings.skin or {}).effects or "auto"
-    local effects_label = effects == "on" and _("always on") or (effects == "off" and _("off") or _("automatic (Cyber theme)"))
-    buttons[#buttons + 1] = { { text = _("Cyber effects") .. ": " .. effects_label, callback = function()
-        local nxt = effects == "auto" and "on" or (effects == "on" and "off" or "auto")
-        self.appdock:setSkin({ effects = nxt })
-        UIManager:close(dialog)
-        context.requestRebuild("ui")
-        self:showSkinEditor(instance, context)
-    end } }
-    buttons[#buttons + 1] = { { text = _("Reset all cards to theme default"), callback = function()
-        self.appdock:resetSkin()
-        UIManager:close(dialog)
-        context.requestRebuild("ui")
-    end } }
-    buttons[#buttons + 1] = { { text = _("Done"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{
-        title = _("Card style") .. "\n" .. _("Replace card backgrounds with a picture or a shape."),
-        buttons = buttons,
+    local page
+    page = {
+        title = _("Card style"),
+        note = _("Replace card backgrounds with a picture or a shape."),
+        rows = function()
+            local rows = {}
+            for _i, kind in ipairs(Skin.KINDS) do
+                rows[#rows + 1] = pageAction(titles[kind], skinKindLabel(self.appdock, kind), function()
+                    self:showSkinKindEditor(instance, context, kind, page)
+                end, _("Cards"))
+            end
+            local effects = (self.appdock.settings.skin or {}).effects or "auto"
+            for _i, option in ipairs({
+                { id = "auto", title = _("automatic (Cyber theme)") },
+                { id = "on", title = _("always on") },
+                { id = "off", title = _("off") },
+            }) do
+                rows[#rows + 1] = pageRadio(option.title, nil, effects == option.id, function()
+                    self.appdock:setSkin({ effects = option.id })
+                    context.requestRebuild("ui")
+                end, _("Cyber effects"))
+            end
+            rows[#rows + 1] = pageAction(_("Reset all cards to theme default"), nil, function()
+                self.appdock:resetSkin()
+                context.requestRebuild("ui")
+            end, _("Reset"))
+            return rows
+        end,
     }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, page)
 end
 
-function DAppManager:showSkinKindEditor(instance, context, kind)
+
+function DAppManager:showSkinKindEditor(instance, context, kind, parent)
     local Skin = require("appdock_skin")
-    local dialog
-    local cfg = (self.appdock.settings.skin or {})[kind] or {}
     local function apply(changes)
         self.appdock:setSkin({ [kind] = changes })
-        UIManager:close(dialog)
         context.requestRebuild("ui")
-        self:showSkinKindEditor(instance, context, kind)
     end
-    local buttons = {}
-    buttons[#buttons + 1] = { { text = (cfg.mode == "theme" and "✓ " or "") .. _("Theme default"), callback = function()
-        apply({ mode = "theme", image = "" })
-    end } }
-    -- Shapes, two per row. With a picture chosen, a shape only reshapes it.
-    local row = {}
-    for _i, shape in ipairs(Skin.SHAPES) do
-        if shape.id ~= "circle" or kind == "app" then
-            local active = (cfg.mode == "shape" or cfg.mode == "image") and cfg.shape == shape.id
-            row[#row + 1] = { text = (active and "✓ " or "") .. _(shape.title), callback = function()
-                apply({ mode = cfg.mode == "image" and "image" or "shape", shape = shape.id })
-            end }
-            if #row == 2 then buttons[#buttons + 1] = row; row = {} end
-        end
-    end
-    if #row > 0 then buttons[#buttons + 1] = row end
-    local has_image = cfg.mode == "image" and type(cfg.image) == "string" and cfg.image ~= ""
-    buttons[#buttons + 1] = { { text = (has_image and "✓ " or "") .. _("Choose picture…"), callback = function()
-        UIManager:close(dialog)
-        AppDockFileChooser.pick{
-            title = _("Choose picture"),
-            hint = _("PNG, JPG, GIF, WEBP or SVG"),
-            path = has_image and cfg.image or nil,
-            extensions = AppDockFileChooser.IMAGES,
-            on_select = function(path)
-                local Wallpaper = require("appdock_wallpaper")
-                if not Wallpaper.isValidPath(path) then
-                    self:showSettingsNotice(_("Choose a PNG, JPG, GIF, WebP or SVG picture."))
-                    return
+    self:openSettingsPage(instance, context, {
+        title = SKIN_KIND_TITLES()[kind],
+        parent = parent or instance.settings_sub,
+        rows = function()
+            local cfg = (self.appdock.settings.skin or {})[kind] or {}
+            local rows = {}
+            rows[#rows + 1] = pageRadio(_("Theme default"), nil, cfg.mode == "theme", function()
+                apply({ mode = "theme", image = "" })
+            end, _("Background"))
+            -- With a picture chosen, a shape only reshapes it.
+            for _i, shape in ipairs(Skin.SHAPES) do
+                if shape.id ~= "circle" or kind == "app" then
+                    local active = (cfg.mode == "shape" or cfg.mode == "image") and cfg.shape == shape.id
+                    rows[#rows + 1] = pageRadio(_(shape.title), nil, active, function()
+                        apply({ mode = cfg.mode == "image" and "image" or "shape", shape = shape.id })
+                    end, _("Background"))
                 end
-                self.appdock:setSkin({ [kind] = { mode = "image", image = path } })
-                context.requestRebuild("ui")
-                self:showSkinKindEditor(instance, context, kind)
-            end,
-            on_cancel = function() self:showSkinKindEditor(instance, context, kind) end,
-        }
-    end } }
-    if has_image then
-        local dim = tonumber(cfg.dim)
-        if dim == nil then dim = kind == "app" and 25 or 35 end
-        buttons[#buttons + 1] = { { text = string.format(_("Fade picture towards card color: %d%%"), dim), callback = function()
-            local nxt = 0
-            for _i, step in ipairs(Skin.DIM_STEPS) do
-                if step > dim then nxt = step; break end
             end
-            apply({ dim = nxt })
-        end } }
-        buttons[#buttons + 1] = { { text = _("Remove picture"), callback = function()
-            apply({ mode = "shape", image = "" })
-        end } }
-    end
-    buttons[#buttons + 1] = { { text = _("Back"), callback = function()
-        UIManager:close(dialog)
-        self:showSkinEditor(instance, context)
-    end } }
-    dialog = ButtonDialog:new{
-        title = SKIN_KIND_TITLES()[kind] .. "\n" .. skinKindLabel(self.appdock, kind),
-        buttons = buttons,
-        rows_per_page = { 6, 7, 8 },
-    }
-    UIManager:show(dialog)
+            local has_image = cfg.mode == "image" and type(cfg.image) == "string" and cfg.image ~= ""
+            rows[#rows + 1] = pageRadio(_("Choose picture…"), has_image and cfg.image or nil, has_image, function()
+                AppDockFileChooser.pick{
+                    title = _("Choose picture"),
+                    hint = _("PNG, JPG, GIF, WEBP or SVG"),
+                    path = has_image and cfg.image or nil,
+                    extensions = AppDockFileChooser.IMAGES,
+                    on_select = function(path)
+                        local Wallpaper = require("appdock_wallpaper")
+                        if not Wallpaper.isValidPath(path) then
+                            self:showSettingsNotice(_("Choose a PNG, JPG, GIF, WebP or SVG picture."))
+                            return
+                        end
+                        self.appdock:setSkin({ [kind] = { mode = "image", image = path } })
+                        context.requestRebuild("ui")
+                    end,
+                }
+            end, _("Background"))
+            if has_image then
+                local dim = tonumber(cfg.dim)
+                if dim == nil then dim = kind == "app" and 25 or 35 end
+                rows[#rows + 1] = pageAction(_("Fade picture towards card color"), nil, function()
+                    local nxt = 0
+                    for _i, step in ipairs(Skin.DIM_STEPS) do
+                        if step > dim then nxt = step; break end
+                    end
+                    apply({ dim = nxt })
+                end, _("Picture"), string.format("%d%%", dim))
+                rows[#rows + 1] = pageAction(_("Remove picture"), nil, function()
+                    apply({ mode = "shape", image = "" })
+                end, _("Picture"))
+            end
+            return rows
+        end,
+    })
 end
 
 function DAppManager:showWallpaperEditor(instance, context)
@@ -4189,19 +4868,27 @@ function DAppManager:showLockscreenProfileImageDialog(instance, context)
     }
 end
 
+
 function DAppManager:showLockscreenMethodDialog(instance, context)
-    local lockscreen = self.appdock.settings.lockscreen
-    local dialog
-    dialog = ButtonDialog:new{
-        title = _("Unlock method") .. "\n" .. _("Always on. Swiping up is the minimum. This protects AppDock only, not device storage."),
-        buttons = {
-            { { text = (lockscreen.method == "swipe" and "✓ " or "") .. _("Swipe up only"), callback = function() self.appdock:setLockscreen("swipe"); UIManager:close(dialog); context.requestRebuild("ui") end } },
-            { { text = (lockscreen.method == "pin" and "✓ " or "") .. _("PIN"), callback = function() UIManager:close(dialog); self:showLockscreenSecretDialog(instance, context, "pin") end } },
-            { { text = (lockscreen.method == "pattern" and "✓ " or "") .. _("Pattern"), callback = function() UIManager:close(dialog); self:showLockscreenSecretDialog(instance, context, "pattern") end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
-        },
-    }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, {
+        title = _("Unlock method"),
+        note = _("Always on. Swiping up is the minimum. This protects AppDock only, not device storage."),
+        rows = function()
+            local lockscreen = self.appdock.settings.lockscreen
+            return {
+                pageRadio(_("Swipe up only"), nil, lockscreen.method == "swipe", function()
+                    self.appdock:setLockscreen("swipe")
+                    context.requestRebuild("ui")
+                end),
+                pageRadio(_("PIN"), nil, lockscreen.method == "pin", function()
+                    self:showLockscreenSecretDialog(instance, context, "pin")
+                end),
+                pageRadio(_("Pattern"), nil, lockscreen.method == "pattern", function()
+                    self:showLockscreenSecretDialog(instance, context, "pattern")
+                end),
+            }
+        end,
+    })
 end
 
 -- Lockscreen clock styles (9.8.0).
@@ -4218,23 +4905,23 @@ function DAppManager:lockscreenClockStyleTitle(style)
     return LOCKSCREEN_CLOCK_STYLES[1].title()
 end
 
+
 function DAppManager:showLockscreenClockStyleDialog(instance, context)
-    local current = self.appdock.settings.lockscreen.clock_style or "standard"
-    local dialog
-    local buttons = {}
-    for _i, entry in ipairs(LOCKSCREEN_CLOCK_STYLES) do
-        buttons[#buttons + 1] = { { text = (current == entry.id and "✓ " or "") .. entry.title(), callback = function()
-            self.appdock:setLockscreenClockStyle(entry.id)
-            UIManager:close(dialog)
-            context.requestRebuild("ui")
-        end } }
-    end
-    buttons[#buttons + 1] = { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{
-        title = _("Clock style") .. "\n" .. _("How the time looks on the lockscreen."),
-        buttons = buttons,
-    }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, {
+        title = _("Clock style"),
+        note = _("How the time looks on the lockscreen."),
+        rows = function()
+            local current = self.appdock.settings.lockscreen.clock_style or "standard"
+            local rows = {}
+            for _i, entry in ipairs(LOCKSCREEN_CLOCK_STYLES) do
+                rows[#rows + 1] = pageRadio(entry.title(), nil, current == entry.id, function()
+                    self.appdock:setLockscreenClockStyle(entry.id)
+                    context.requestRebuild("ui")
+                end)
+            end
+            return rows
+        end,
+    })
 end
 
 -- Standby while charging (9.9.0).
@@ -4252,27 +4939,26 @@ function DAppManager:standbyModeTitle()
     return STANDBY_MODES[1].title()
 end
 
+
 function DAppManager:showStandbyDialog(instance, context)
-    local current = self.appdock:getStandbyMode()
-    local dialog
-    local buttons = {}
-    for _i, entry in ipairs(STANDBY_MODES) do
-        buttons[#buttons + 1] = { { text = (current == entry.id and "✓ " or "") .. entry.title(), callback = function()
-            self.appdock:setStandbyMode(entry.id)
-            UIManager:close(dialog)
-            context.requestRebuild("ui")
-        end } }
-    end
-    buttons[#buttons + 1] = { { text = _("Start standby now"), callback = function()
-        UIManager:close(dialog)
-        UIManager:nextTick(function() self.appdock:showStandby() end)
-    end } }
-    buttons[#buttons + 1] = { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{
-        title = _("Standby while charging") .. "\n" .. _("The lockscreen look with a very large clock. Tap the screen to leave."),
-        buttons = buttons,
-    }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, {
+        title = _("Standby while charging"),
+        note = _("The lockscreen look with a very large clock. Tap the screen to leave."),
+        rows = function()
+            local current = self.appdock:getStandbyMode()
+            local rows = {}
+            for _i, entry in ipairs(STANDBY_MODES) do
+                rows[#rows + 1] = pageRadio(entry.title(), nil, current == entry.id, function()
+                    self.appdock:setStandbyMode(entry.id)
+                    context.requestRebuild("ui")
+                end)
+            end
+            rows[#rows + 1] = pageAction(_("Start standby now"), nil, function()
+                UIManager:nextTick(function() self.appdock:showStandby() end)
+            end, _("Now"))
+            return rows
+        end,
+    })
 end
 
 function DAppManager:showLockscreenEditor(instance, context)
@@ -4281,9 +4967,9 @@ function DAppManager:showLockscreenEditor(instance, context)
     dialog = ButtonDialog:new{
         title = _("AppDock lockscreen") .. "\n" .. _("Always on. Swiping up is the minimum. This protects AppDock only, not device storage."),
         buttons = {
-            { { text = (lockscreen.method == "swipe" and "✓ " or "") .. _("Swipe up only"), callback = function() self.appdock:setLockscreen("swipe"); UIManager:close(dialog); context.requestRebuild("ui") end } },
-            { { text = (lockscreen.method == "pin" and "✓ " or "") .. _("PIN"), callback = function() UIManager:close(dialog); self:showLockscreenSecretDialog(instance, context, "pin") end } },
-            { { text = (lockscreen.method == "pattern" and "✓ " or "") .. _("Pattern"), callback = function() UIManager:close(dialog); self:showLockscreenSecretDialog(instance, context, "pattern") end } },
+            { { radio = true, checked = (lockscreen.method == "swipe") and true or false, text = _("Swipe up only"), callback = function() self.appdock:setLockscreen("swipe"); UIManager:close(dialog); context.requestRebuild("ui") end } },
+            { { radio = true, checked = (lockscreen.method == "pin") and true or false, text = _("PIN"), callback = function() UIManager:close(dialog); self:showLockscreenSecretDialog(instance, context, "pin") end } },
+            { { radio = true, checked = (lockscreen.method == "pattern") and true or false, text = _("Pattern"), callback = function() UIManager:close(dialog); self:showLockscreenSecretDialog(instance, context, "pattern") end } },
             { { text = _("Name") .. ": " .. ((lockscreen.profile_name and lockscreen.profile_name ~= "") and lockscreen.profile_name or _("Not set")), callback = function() UIManager:close(dialog); self:showLockscreenNameDialog(instance, context) end } },
             { { text = lockscreen.profile_image_path and lockscreen.profile_image_path ~= "" and _("Change profile image") or _("Add profile image"), callback = function() UIManager:close(dialog); self:showLockscreenProfileImageDialog(instance, context) end } },
             { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
@@ -4340,49 +5026,60 @@ function DAppManager:showPluginLogoPathDialog(instance, context, app)
     }
 end
 
+
 function DAppManager:showPluginLogoEditor(instance, context)
     if self.appdock.settings.beta.plugin_custom_logos ~= true then
         self:showSettingsNotice(_("Enable custom plugin logos in Beta features first."))
         return
     end
-    local apps, buttons = self.appdock:getPluginApps(), {}
-    local dialog
-    for _, app in ipairs(apps) do
-        buttons[#buttons + 1] = { { text = app.custom_logo_path and ("✓ " .. app.title) or app.title, callback = function()
-            UIManager:close(dialog)
-            self:showPluginLogoPathDialog(instance, context, app)
-        end } }
-    end
-    if #buttons == 0 then
+    if #self.appdock:getPluginApps() == 0 then
         self:showSettingsNotice(_("No compatible non-DApp plugin tiles are currently available."))
         return
     end
-    buttons[#buttons + 1] = { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{ title = _("Custom plugin logos"), buttons = buttons, rows_per_page = { 4, 5, 6 } }
-    UIManager:show(dialog)
+    self:openSettingsPage(instance, context, {
+        title = _("Custom plugin logos"),
+        rows = function()
+            local rows = {}
+            for _i, app in ipairs(self.appdock:getPluginApps()) do
+                rows[#rows + 1] = pageAction(app.title, nil, function()
+                    self:showPluginLogoPathDialog(instance, context, app)
+                end, _("Plugins"), app.custom_logo_path and "✓" or nil)
+            end
+            return rows
+        end,
+    })
 end
 
+
 function DAppManager:showBetaFeatures(instance, context)
-    local beta = self.appdock.settings.beta
-    local dialog
     local function toggle(key)
-        self.appdock:setBetaOption(key, not beta[key])
-        UIManager:close(dialog)
+        self.appdock:setBetaOption(key, not self.appdock.settings.beta[key])
         context.requestRebuild("ui")
     end
-    dialog = ButtonDialog:new{
+    self:openSettingsPage(instance, context, {
         title = _("Beta features"),
-        buttons = {
-            { { text = (beta.plugin_dapp_host and "✓ " or "") .. _("Run plugin tiles in AppDock hosts (Beta · no split screen)"), callback = function() toggle("plugin_dapp_host") end } },
-            { { text = (beta.windows and "✓ " or "") .. _("Open apps as movable, resizable windows"), callback = function() toggle("windows") end } },
-            { { text = (beta.windows_dither and "✓ " or "") .. _("Window Mode: 8-color dither (faster)"), callback = function() toggle("windows_dither") end } },
-            { { text = (beta.manual_app_spacing and "✓ " or "") .. _("Manual app spacing"), callback = function() toggle("manual_app_spacing") end } },
-            { { text = (beta.plugin_custom_logos and "✓ " or "") .. _("Custom logos for non-DApp plugins"), callback = function() toggle("plugin_custom_logos") end } },
-            { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },
-        },
-    }
-    UIManager:show(dialog)
+        rows = function()
+            local beta = self.appdock.settings.beta
+            return {
+                pageCheck(_("Run plugin tiles in AppDock hosts (Beta · no split screen)"), nil, beta.plugin_dapp_host,
+                    function() toggle("plugin_dapp_host") end, _("Windows & plugins")),
+                pageCheck(_("Open apps as movable, resizable windows"), nil, beta.windows,
+                    function() toggle("windows") end, _("Windows & plugins")),
+                pageCheck(_("Window Mode: 8-color dither (faster)"), nil, beta.windows_dither,
+                    function() toggle("windows_dither") end, _("Windows & plugins")),
+                pageCheck(_("Plugin windows: use AppDock theme colors"), nil, beta.plugin_theme_colors ~= false, function()
+                    self.appdock:setBetaOption("plugin_theme_colors", beta.plugin_theme_colors == false)
+                    context.requestRebuild("ui")
+                end, _("Windows & plugins")),
+                pageCheck(_("Custom logos for non-DApp plugins"), nil, beta.plugin_custom_logos,
+                    function() toggle("plugin_custom_logos") end, _("Windows & plugins")),
+                pageCheck(_("Manual app spacing"), nil, beta.manual_app_spacing,
+                    function() toggle("manual_app_spacing") end, _("Layout")),
+            }
+        end,
+    })
 end
+
 
 function DAppManager:showControlCenterEditor(instance, context)
     local labels = {
@@ -4390,24 +5087,21 @@ function DAppManager:showControlCenterEditor(instance, context)
         rotate = _("Rotate"), autorotate = _("Auto-rotate"),
         sleep = _("Sleep"), power_saving = _("Save power"), wallpaper = _("Background image"),
     }
-    local dialog
-    local function show()
-        local current = {}
-        for _, tile_id in ipairs(self.appdock:getQuickSettingsTiles()) do current[tile_id] = true end
-        local buttons = {}
-        for _, tile_id in ipairs({ "wifi", "night", "refresh", "edit", "rotate", "autorotate", "sleep", "power_saving", "wallpaper" }) do
-            buttons[#buttons + 1] = { { text = (current[tile_id] and "✓ " or "") .. labels[tile_id], callback = function()
-                self.appdock:setQuickTileEnabled(tile_id, not current[tile_id])
-                UIManager:close(dialog)
-                UIManager:nextTick(function() show() end)
-                context.requestRebuild("ui")
-            end } }
-        end
-        buttons[#buttons + 1] = { { text = _("Done"), callback = function() UIManager:close(dialog); context.requestRebuild("ui") end } }
-        dialog = ButtonDialog:new{ title = _("Control center tiles"), buttons = buttons, rows_per_page = { 4, 5, 6 } }
-        UIManager:show(dialog)
-    end
-    show()
+    self:openSettingsPage(instance, context, {
+        title = _("Control center tiles"),
+        rows = function()
+            local current = {}
+            for _i, tile_id in ipairs(self.appdock:getQuickSettingsTiles()) do current[tile_id] = true end
+            local rows = {}
+            for _i, tile_id in ipairs({ "wifi", "night", "refresh", "edit", "rotate", "autorotate", "sleep", "power_saving", "wallpaper" }) do
+                rows[#rows + 1] = pageCheck(labels[tile_id], nil, current[tile_id] == true, function()
+                    self.appdock:setQuickTileEnabled(tile_id, not current[tile_id])
+                    context.requestRebuild("ui")
+                end)
+            end
+            return rows
+        end,
+    })
 end
 
 function DAppManager:showSettingsSearch(instance, context)
@@ -4439,47 +5133,57 @@ function DAppManager:showSettingsSearch(instance, context)
     dialog:onShowKeyboard()
 end
 
+
 function DAppManager:showDAppPermissions(instance, context)
-    local eligible = {}
-    for id, definition in pairs(self.definitions) do
-        if definition.backgroundTick or definition.onAutostart then
-            eligible[#eligible + 1] = { id = id, definition = definition }
+    local function eligibleApps()
+        local eligible = {}
+        for id, definition in pairs(self.definitions) do
+            if definition.backgroundTick or definition.onAutostart then
+                eligible[#eligible + 1] = { id = id, definition = definition }
+            end
         end
+        table.sort(eligible, function(left, right) return left.definition.title:lower() < right.definition.title:lower() end)
+        return eligible
     end
-    table.sort(eligible, function(left, right) return left.definition.title:lower() < right.definition.title:lower() end)
-    if #eligible == 0 then
+    if #eligibleApps() == 0 then
         self:showSettingsNotice(_("No installed DApp currently declares a background or autostart capability."))
         return
     end
-    local dialog
-    local function showEditor(entry)
-        local permissions = self.appdock:getDAppPermissions(entry.id)
-        local editor
-        editor = ButtonDialog:new{
-            title = entry.definition.title .. "\n" .. _("Permissions apply only while KOReader is running."),
-            buttons = {
-                { { text = (permissions.background and "✓ " or "") .. _("Run in background for notifications"), enabled = entry.definition.backgroundTick ~= nil, callback = function()
-                    self.appdock:setDAppPermission(entry.id, "background", not permissions.background)
-                    UIManager:close(editor); UIManager:nextTick(function() showEditor(entry) end); context.requestRebuild("ui")
-                end } },
-                { { text = (permissions.autostart and "✓ " or "") .. _("Start automatically"), enabled = entry.definition.onAutostart ~= nil, callback = function()
-                    self.appdock:setDAppPermission(entry.id, "autostart", not permissions.autostart)
-                    UIManager:close(editor); UIManager:nextTick(function() showEditor(entry) end); context.requestRebuild("ui")
-                end } },
-                { { text = _("Done"), callback = function() UIManager:close(editor) end } },
-            },
-        }
-        UIManager:show(editor)
+    local list_page
+    local function openEntry(entry)
+        self:openSettingsPage(instance, context, {
+            title = entry.definition.title,
+            parent = list_page,
+            note = _("Permissions apply only while KOReader is running."),
+            rows = function()
+                local permissions = self.appdock:getDAppPermissions(entry.id)
+                return {
+                    pageCheck(_("Run in background for notifications"), nil, permissions.background, function()
+                        self.appdock:setDAppPermission(entry.id, "background", not permissions.background)
+                        context.requestRebuild("ui")
+                    end, nil, entry.definition.backgroundTick == nil),
+                    pageCheck(_("Start automatically"), nil, permissions.autostart, function()
+                        self.appdock:setDAppPermission(entry.id, "autostart", not permissions.autostart)
+                        context.requestRebuild("ui")
+                    end, nil, entry.definition.onAutostart == nil),
+                }
+            end,
+        })
     end
-    local buttons = {}
-    for entry_index, entry in ipairs(eligible) do
-        local permissions = self.appdock:getDAppPermissions(entry.id)
-        local status = (permissions.background and _("background") or _("no background")) .. " · " .. (permissions.autostart and _("autostart") or _("manual"))
-        buttons[#buttons + 1] = { { text = entry.definition.title .. " — " .. status, callback = function() UIManager:close(dialog); showEditor(entry) end } }
-    end
-    buttons[#buttons + 1] = { { text = _("Done"), callback = function() UIManager:close(dialog) end } }
-    dialog = ButtonDialog:new{ title = _("DApp permissions"), buttons = buttons }
-    UIManager:show(dialog)
+    list_page = {
+        title = _("DApp permissions"),
+        rows = function()
+            local rows = {}
+            for _i, entry in ipairs(eligibleApps()) do
+                local permissions = self.appdock:getDAppPermissions(entry.id)
+                local status = (permissions.background and _("background") or _("no background")) .. " · "
+                    .. (permissions.autostart and _("autostart") or _("manual"))
+                rows[#rows + 1] = pageAction(entry.definition.title, status, function() openEntry(entry) end, _("Apps"))
+            end
+            return rows
+        end,
+    }
+    self:openSettingsPage(instance, context, list_page)
 end
 
 function DAppManager:showCustomThemeNameDialog(instance, context)
@@ -4599,23 +5303,15 @@ function DAppManager:_buildHelpPane(instance, context)
     return self.help:buildPane(instance, context)
 end
 
-function DAppManager:_buildSettingsPane(instance, context)
-    local pane = WidgetContainer:new{
-        dimen = Geom:new{ w = context.dimen.w, h = context.dimen.h },
-    }
-    local width, height = context.dimen.w, context.dimen.h
-    -- The base rhythm remains compact for E-Ink. Content itself scrolls like
-    -- Android Settings, so controls never need to become unreadably small.
-    local margin, gap = scale(16), scale(14)
-    local sidebar_width = math.min(scale(280), math.max(scale(116), math.floor(width * .36)))
-    local content_x = margin + sidebar_width + gap
-    local content_width = math.max(scale(96), width - content_x - margin)
-    local row_height = math.max(scale(54), math.min(scale(68), math.floor(height * .095)))
+function DAppManager:_collectSettingsData(instance, context)
     local categories = {
         { id = "network", title = _("Network"), subtitle = _("Connections"), logo = "network" },
         { id = "display", title = _("Display"), subtitle = _("Light and theme"), logo = "display" },
+        { id = "homescreen", title = HomescreenType and HomescreenType.t(self.appdock, "cat_title") or _("Homescreen"),
+            subtitle = HomescreenType and HomescreenType.t(self.appdock, "cat_sub") or _("Layout"), logo = "appdock" },
         { id = "lockscreen", title = _("Lockscreen"), subtitle = _("Unlock, profile, clock"), logo = "settings" },
         { id = "dockai", title = _("DockAI"), subtitle = _("Limits and API keys"), logo = "dockai" },
+        { id = "hardware", title = _("Hardware"), subtitle = _("Screen, sound and keys"), logo = "settings" },
         { id = "storage", title = _("Storage"), subtitle = _("Space usage"), logo = "file_manager" },
         { id = "health", title = Health and Health.t(self.appdock, "cat_title") or _("Health & reading"),
             subtitle = Health and Health.t(self.appdock, "cat_sub") or _("Eyes, statistics, breaks"), logo = "timer" },
@@ -4624,8 +5320,9 @@ function DAppManager:_buildSettingsPane(instance, context)
         { id = "simple", title = _("Simple Mode"), subtitle = _("Focus mode"), logo = "appdock" },
         { id = "other", title = _("Other"), subtitle = _("AppDock"), logo = "settings" },
     }
-    instance.settings_category = instance.settings_category or "network"
     local requested_category = instance.settings_category
+    -- Remembered so choices from other modules can open a sub page here.
+    self._settings_instance, self._settings_context = instance, context
     local wifi_on, wifi_available = self:_wifiState()
     local selected_theme_id, selected_theme = Theme.resolveDefinition(self.appdock.settings)
     local selected_theme_title = selected_theme.title or selected_theme_id
@@ -4646,6 +5343,7 @@ function DAppManager:_buildSettingsPane(instance, context)
     local rows_by_category = {
         network = {
             {
+                id = "wifi",
                 title = _("Wi-Fi"),
                 subtitle = wifi_available and _("Internet connection") or _("Unavailable"),
                 enabled = wifi_on,
@@ -4654,36 +5352,28 @@ function DAppManager:_buildSettingsPane(instance, context)
         },
         display = {
             {
+                id = "brightness",
                 title = _("Brightness & warmth"),
                 subtitle = _("Open native light controls"),
                 show_state = false,
                 callback = function() self:showFrontlightSettings() end,
             },
             {
+                id = "volume",
                 title = _("Volume"),
                 subtitle = string.format(_("System audio · %d%%"), tonumber(self.appdock.settings.volume_percent) or 100),
                 show_state = false,
                 callback = function() self:showVolumeSettings() end,
             },
             {
-                title = _("Color themes"),
-                subtitle = selected_theme_title .. " · " .. selected_theme.primary,
+                id = "inkui_manager",
+                title = _("InkUI Manager"),
+                subtitle = selected_theme_title .. " · " .. _("Themes, wallpaper, logos, effects"),
                 show_state = false,
-                callback = function() self:showThemeEditor(instance, context) end,
+                callback = function() self:activate("inkui_manager", nil) end,
             },
             {
-                title = _("Store design"),
-                subtitle = active_design and (active_design.title .. " · " .. (active_design.button_style == "3d" and _("3D") or _("rounded"))) or _("Not active · browse AppStore designs"),
-                show_state = false,
-                callback = function() self:showStoreDesignEditor(instance, context) end,
-            },
-            {
-                title = _("Launcher layout"),
-                subtitle = string.format(_("%d px spacing · %s · search %s"), self.appdock.settings.layout.app_spacing, self.appdock.settings.layout.logo_shape == "circle" and _("circle") or _("rounded"), self.appdock.settings.layout.search_enabled and _("on") or _("off")),
-                show_state = false,
-                callback = function() self:showLauncherLayout(instance, context) end,
-            },
-            {
+                id = "gestures",
                 title = _("Gesture navigation"),
                 subtitle = self.appdock.getNavigationMode and self.appdock:getNavigationMode() == "gestures"
                     and _("Swipe from the sides: Back · fast up: Home · slow up: Open apps")
@@ -4696,6 +5386,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "autorotate",
                 title = _("Auto-rotate"),
                 subtitle = not (self.appdock.hasRotationSensor and self.appdock:hasRotationSensor())
                     and _("Unavailable · this device has no rotation sensor")
@@ -4713,54 +5404,35 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "accessibility",
                 title = _("Text & contrast"),
                 subtitle = string.format(_("%d%% text · %s contrast"), math.floor((accessibility_settings.text_scale or 1) * 100 + .5), accessibility_settings.high_contrast and _("high") or _("standard")),
                 show_state = false,
                 callback = function() self:showAccessibilityEditor(instance, context) end,
             },
             {
+                id = "screen_dpi",
+                title = _("Screen DPI"),
+                subtitle = dpiSummary() .. " · " .. _("Applies after restart"),
+                show_state = false,
+                callback = function() self:showScreenDpi() end,
+            },
+            {
+                id = "refresh",
                 title = _("Refresh"),
                 subtitle = string.format(_("%s · periodic full redraw"), refresh_interval % 60 == 0 and string.format(_("Every %d min"), refresh_interval / 60) or string.format(_("Every %d sec"), refresh_interval)),
                 show_state = false,
                 callback = function() self:showRefreshSettings() end,
             },
             {
-                title = _("Background image"),
-                subtitle = wallpaper_settings.enabled and _("Enabled · local file") or _("Disabled"),
-                show_state = false,
-                callback = function() self:showWallpaperEditor(instance, context) end,
-            },
-            {
-                title = _("Card style"),
-                subtitle = self:_skinSummary(),
-                show_state = false,
-                callback = function() self:showSkinEditor(instance, context) end,
-            },
-            {
-                title = _("Black outlines"),
-                subtitle = beta_settings.black_borders and _("Visible around AppDock controls") or _("Not shown"),
-                enabled = beta_settings.black_borders,
-                callback = function()
-                    self.appdock:setBetaOption("black_borders", not beta_settings.black_borders)
-                    context.requestRebuild("ui")
-                end,
-            },
-            {
-                title = _("Keep background image in night mode"),
-                subtitle = beta_settings.keep_wallpaper_original_in_night and _("Original image is retained") or _("Standard night processing"),
-                enabled = beta_settings.keep_wallpaper_original_in_night,
-                callback = function()
-                    self.appdock:setBetaOption("keep_wallpaper_original_in_night", not beta_settings.keep_wallpaper_original_in_night)
-                    context.requestRebuild("ui")
-                end,
-            },
-            {
+                id = "plugin_logos",
                 title = _("Custom plugin logos"),
                 subtitle = beta_settings.plugin_custom_logos and _("Choose a local logo for a non-DApp plugin") or _("Enable in Beta features first"),
                 show_state = false,
                 callback = function() self:showPluginLogoEditor(instance, context) end,
             },
             {
+                id = "beta",
                 title = _("Beta features"),
                 subtitle = (beta_settings.windows and _("windows") or _("full screen")) .. " · " .. (beta_settings.manual_app_spacing and _("manual spacing") or _("fixed spacing")) .. " · " .. (beta_settings.plugin_custom_logos and _("plugin logos") or _("standard logos")),
                 show_state = false,
@@ -4769,12 +5441,14 @@ function DAppManager:_buildSettingsPane(instance, context)
         },
         storage = {
             {
+                id = "integrity",
                 title = _("Storage & integrity"),
                 subtitle = _("Calculating local AppDock data"),
                 show_state = false,
                 callback = function() self:showIntegrityStatus() end,
             },
             {
+                id = "tbs",
                 title = _("TBS Account & cloud sync"),
                 subtitle = tbs_status.signed_in
                     and string.format(_("Connected · %d queued Store item(s) · settings backup"), tbs_status.pending_installation_count or 0)
@@ -4785,6 +5459,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "backup",
                 title = _("Backup & migration"),
                 subtitle = _("Move local settings over Wi-Fi · TBS credentials stay private"),
                 show_state = false,
@@ -4793,6 +5468,7 @@ function DAppManager:_buildSettingsPane(instance, context)
         },
         simple = {
             {
+                id = "simple_home",
                 title = _("Simple homescreen"),
                 subtitle = _("Apps only · 4×3 grid"),
                 enabled = self.appdock:isSimpleModeEnabled("homescreen"),
@@ -4802,6 +5478,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "simple_quick",
                 title = _("Simple quick settings"),
                 subtitle = _("Wi-Fi, Night, Save power, brightness"),
                 enabled = self.appdock:isSimpleModeEnabled("quick_settings"),
@@ -4811,6 +5488,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "simple_find",
                 title = _("Quick find"),
                 subtitle = _("Settings, files, reading, browser"),
                 enabled = self.appdock:isSimpleModeEnabled("focus_apps"),
@@ -4822,6 +5500,7 @@ function DAppManager:_buildSettingsPane(instance, context)
         },
         other = {
             {
+                id = "sleepscreen",
                 title = _("Sleep screen"),
                 subtitle = self.appdock.settings.sleepscreen_enabled and _("Show AppDock screen when entering sleep") or _("Use the standard KOReader sleep screen"),
                 enabled = self.appdock.settings.sleepscreen_enabled,
@@ -4831,6 +5510,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "sleep_editor",
                 title = _("Sleepscreen editor"),
                 subtitle = _("Create a preset with live preview · more in AppStore → Sleepscreens"),
                 show_state = false,
@@ -4845,6 +5525,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "setup_wizard",
                 title = _("Setup Wizard"),
                 subtitle = _("Guided setup for appearance and local options"),
                 show_state = false,
@@ -4859,6 +5540,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "first_setup",
                 title = _("First-time setup"),
                 subtitle = _("Run the welcome setup again (language, theme, device, TBS account)"),
                 show_state = false,
@@ -4869,6 +5551,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "update_notice",
                 title = _("Update notice"),
                 subtitle = (self.appdock.shouldShowUpdateDialog and self.appdock:shouldShowUpdateDialog())
                     and _("Shown whenever AppDock starts") or _("Hidden for this AppDock version"),
@@ -4883,24 +5566,28 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "control_center",
                 title = _("Control center"),
                 subtitle = _("Choose quick setting tiles"),
                 show_state = false,
                 callback = function() self:showControlCenterEditor(instance, context) end,
             },
             {
+                id = "permissions",
                 title = _("DApp permissions"),
                 subtitle = _("Background and automatic start"),
                 show_state = false,
                 callback = function() self:showDAppPermissions(instance, context) end,
             },
             {
+                id = "arrange",
                 title = _("Arrange apps & widgets"),
                 subtitle = _("Order shown on the homescreen"),
                 show_state = false,
                 callback = function() self:showArrangementEditor(instance, context) end,
             },
             {
+                id = "about",
                 title = _("About AppDock"),
                 subtitle = string.format(_("Version %s · AppDock overview"), self.appdock.getRelease and self.appdock:getRelease() or "8.2.18"),
                 show_state = false,
@@ -4910,12 +5597,14 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "ui_language",
                 title = _("UI language"),
                 subtitle = (G_reader_settings:readSetting("language") == "de") and _("German · restart required") or _("English · restart required"),
                 show_state = false,
                 callback = function() self:showLanguageSelector(context) end,
             },
             {
+                id = "keyboard_language",
                 title = _("Keyboard language"),
                 subtitle = (self.appdock.getKeyboardLanguage and self.appdock:getKeyboardLanguage() == "de") and _("German suggestions")
                     or (self.appdock.getKeyboardLanguage and self.appdock:getKeyboardLanguage() == "en") and _("English suggestions")
@@ -4924,6 +5613,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 callback = function() self:showKeyboardLanguageSelector(context) end,
             },
             {
+                id = "keyboard",
                 title = _("AppDock keyboard"),
                 subtitle = (not self.appdock.getKeyboardEnabled or self.appdock:getKeyboardEnabled())
                     and _("Enabled · AppDock keyboard") or _("Disabled · use KOReader keyboard"),
@@ -4949,6 +5639,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "launch_start",
                 title = _("Open AppDock on startup"),
                 subtitle = self.appdock.settings.launch_on_start and _("Enabled") or _("Disabled"),
                 enabled = self.appdock.settings.launch_on_start,
@@ -4958,6 +5649,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 end,
             },
             {
+                id = "workspace",
                 title = _("Local workspace"),
                 subtitle = workspace_settings.restore_enabled and _("Restore permitted local apps") or _("Disabled · no session is restored"),
                 enabled = workspace_settings.restore_enabled,
@@ -4968,8 +5660,16 @@ function DAppManager:_buildSettingsPane(instance, context)
     -- DockAI (9.10.0): the user's daily/weekly allowance and the admin gate.
     local dockai_ok, dockai_rows = pcall(function() return self.dockai:settingsRows(context) end)
     rows_by_category.dockai = dockai_ok and dockai_rows or {}
+    local hardware_ok, hardware_rows = pcall(function()
+        return require("appdock_effects").hardwareRows(self.appdock, context)
+    end)
+    rows_by_category.hardware = hardware_ok and hardware_rows or {}
+    for hardware_index, hardware_id in ipairs({ "hw_ripple", "hw_vibe" }) do
+        if rows_by_category.hardware[hardware_index] then rows_by_category.hardware[hardware_index].id = hardware_id end
+    end
     rows_by_category.health = Health and Health.settingsRows(self.appdock, context) or {}
     rows_by_category.features = Features and Features.settingsRows(self.appdock, context) or {}
+    rows_by_category.homescreen = HomescreenType and HomescreenType.settingsRows(self.appdock, context) or {}
     -- Lockscreen (9.8.0): its own category with the former Lockscreen dialog
     -- split into rows, plus the clock style.
     local lockscreen_name = type(lockscreen_settings.profile_name) == "string" and lockscreen_settings.profile_name or ""
@@ -5013,11 +5713,22 @@ function DAppManager:_buildSettingsPane(instance, context)
     }
 
     table.insert(rows_by_category.network, {
+        id = "bluetooth",
         title = _("Bluetooth"),
         subtitle = _("AppDock-eigene Bluetooth-Steuerung über Kobo-/BlueZ-D-Bus"),
         show_state = false,
         callback = function() self:showBluetoothSettings() end,
     })
+
+    -- InkUI: rotation, refresh and volume are device hardware, not looks.
+    do
+        local moving = { volume = true, autorotate = true, refresh = true }
+        local keep = {}
+        for _i, row in ipairs(rows_by_category.display) do
+            if row.id and moving[row.id] then table.insert(rows_by_category.hardware, row) else keep[#keep + 1] = row end
+        end
+        rows_by_category.display = keep
+    end
 
     -- Android Settings uses labelled groups; preserve every existing action but
     -- attach a semantic icon and a compact section heading to each one.
@@ -5036,9 +5747,70 @@ function DAppManager:_buildSettingsPane(instance, context)
         end
     end
 
+
+    -- Storage numbers are only measured while the Storage page is open.
+    local storage_data
+    if instance.settings_category == "storage" and not instance.settings_sub
+        and not (type(instance.settings_query) == "string" and instance.settings_query:match("%S")) then
+        local ok_storage, segments, total, files, dapps = pcall(collectStorageSegments, self.appdock, self)
+        if ok_storage then
+            storage_data = { segments = segments, total = total, files = files, dapps = dapps, human = humanSize }
+        end
+    end
+    return {
+        categories = categories, category_by_id = category_by_id, rows_by_category = rows_by_category,
+        night_mode = night_mode, accessibility_settings = accessibility_settings, workspace_settings = workspace_settings,
+        requested_category = requested_category, beta_settings = beta_settings, wallpaper_settings = wallpaper_settings,
+        lockscreen_settings = lockscreen_settings, wifi_on = wifi_on, wifi_available = wifi_available,
+        selected_theme_id = selected_theme_id, selected_theme = selected_theme, active_design = active_design,
+        theme_settings = theme_settings, tbs_status = tbs_status, refresh_interval = refresh_interval,
+        storage = storage_data,
+        keyboard_enabled = not self.appdock.getKeyboardEnabled or self.appdock:getKeyboardEnabled(),
+        integrity = instance.settings_category == "storage" and self:getIntegrityStatus() or nil,
+    }
+end
+
+-- The InkUI Settings (appdock_inksettings.lua). The classic pane below stays as a
+-- fallback in case the new module cannot load on a given KOReader build.
+function DAppManager:_buildSettingsPane(instance, context)
+    local data = self:_collectSettingsData(instance, context)
+    local ok_module, InkSettings = pcall(requireAppDockModule, "appdock_inksettings")
+    if ok_module and type(InkSettings) == "table" and type(InkSettings.build) == "function" then
+        local ok_build, pane = pcall(InkSettings.build, self, instance, context, data)
+        if ok_build and type(pane) == "table" then return pane end
+        logger.warn("AppDock: InkUI settings failed, using the classic pane: " .. tostring(pane))
+    else
+        logger.warn("AppDock: InkUI settings unavailable: " .. tostring(InkSettings))
+    end
+    return self:_buildSettingsPaneLegacy(instance, context, data)
+end
+
+function DAppManager:_buildSettingsPaneLegacy(instance, context, data)
+    local pane = WidgetContainer:new{
+        dimen = Geom:new{ w = context.dimen.w, h = context.dimen.h },
+    }
+    local width, height = context.dimen.w, context.dimen.h
+    -- The base rhythm remains compact for E-Ink. Content itself scrolls like
+    -- Android Settings, so controls never need to become unreadably small.
+    local margin, gap = scale(16), scale(14)
+    local sidebar_width = math.min(scale(280), math.max(scale(116), math.floor(width * .36)))
+    local content_x = margin + sidebar_width + gap
+    local content_width = math.max(scale(96), width - content_x - margin)
+    local row_height = math.max(scale(54), math.min(scale(68), math.floor(height * .095)))
+    local categories, category_by_id, rows_by_category = data.categories, data.category_by_id, data.rows_by_category
+    local night_mode, accessibility_settings, workspace_settings = data.night_mode, data.accessibility_settings, data.workspace_settings
+    local beta_settings, wallpaper_settings, lockscreen_settings = data.beta_settings, data.wallpaper_settings, data.lockscreen_settings
+    local wifi_on, wifi_available, selected_theme_id, selected_theme = data.wifi_on, data.wifi_available, data.selected_theme_id, data.selected_theme
+    local active_design, theme_settings, tbs_status, refresh_interval = data.active_design, data.theme_settings, data.tbs_status, data.refresh_interval
+    if not instance.settings_category or instance.settings_category == "home" or instance.settings_category == "more" then
+        instance.settings_category = "network"
+    end
+    local requested_category = instance.settings_category
     local search_query = type(instance.settings_query) == "string" and instance.settings_query:gsub("^%s+", ""):gsub("%s+$", "") or ""
     local normalized_query = search_query:lower()
     local selected_category, rows
+    local sub_page = normalized_query == "" and instance.settings_sub or nil
+    if normalized_query ~= "" then instance.settings_sub = nil end
     if normalized_query ~= "" then
         rows = {}
         for _, category in ipairs(categories) do
@@ -5057,10 +5829,19 @@ function DAppManager:_buildSettingsPane(instance, context)
     else
         selected_category = category_by_id[requested_category] or categories[1]
         rows = rows_by_category[selected_category.id] or {}
+        if sub_page then
+            local ok_rows, sub_rows = pcall(sub_page.rows)
+            rows = ok_rows and type(sub_rows) == "table" and sub_rows or {}
+            for _i, sub_row in ipairs(rows) do
+                sub_row.section = sub_row.section or sub_page.title
+            end
+        end
     end
 
+    local is_storage = selected_category.id == "storage" and not sub_page
+    local show_preview = selected_category.id == "display" and not sub_page
     local storage_segments, storage_total, storage_file_count, storage_dapps
-    if selected_category.id == "storage" then
+    if is_storage then
         local storage_ok
         storage_ok, storage_segments, storage_total, storage_file_count, storage_dapps = pcall(collectStorageSegments, self.appdock, self)
         if not storage_ok then
@@ -5073,14 +5854,14 @@ function DAppManager:_buildSettingsPane(instance, context)
     local search_height = scale(44)
     local sidebar_search_y = margin + sidebar_title_height + scale(12)
     local sidebar_list_y = sidebar_search_y + search_height + scale(18)
-    local category_groups = { { "network" }, { "display", "lockscreen", "dockai", "storage" }, { "health", "features" }, { "simple", "other" } }
+    local category_groups = { { "network" }, { "display", "homescreen", "lockscreen", "dockai", "hardware", "storage" }, { "health", "features" }, { "simple", "other" } }
     local group_gap = scale(16)
     local category_available = height - sidebar_list_y - margin - group_gap * (#category_groups - 1)
     local category_height = math.max(scale(40), math.min(scale(64), math.floor(category_available / #categories)))
-    local preview_height = selected_category.id == "display" and math.max(scale(100), math.min(scale(132), math.floor(content_width * .40))) or 0
+    local preview_height = show_preview and math.max(scale(100), math.min(scale(132), math.floor(content_width * .40))) or 0
     local content_header_y = margin
     local content_caption_y = content_header_y + scale(40)
-    local list_y = selected_category.id == "display" and (content_caption_y + preview_height + scale(10)) or (content_caption_y + scale(4))
+    local list_y = show_preview and (content_caption_y + preview_height + scale(10)) or (content_caption_y + scale(4))
     local list_height = math.max(scale(72), height - list_y - margin)
 
     local content = OverlapGroup:new{
@@ -5103,11 +5884,22 @@ function DAppManager:_buildSettingsPane(instance, context)
             overlap_offset = { margin, sidebar_search_y },
         },
         TextWidget:new{
-            text = selected_category.title, face = Font:getFace("cfont", Theme.adjustText(ACTIVE_APPDOCK, scale(28), scale(18))),
-            fgcolor = SP.title, bold = true, max_width = content_width, padding = 0,
-            overlap_offset = { content_x + scale(4), content_header_y },
+            text = sub_page and sub_page.title or selected_category.title,
+            face = Font:getFace("cfont", Theme.adjustText(ACTIVE_APPDOCK, scale(28), scale(18))),
+            fgcolor = SP.title, bold = true, max_width = content_width - (sub_page and scale(48) or 0), padding = 0,
+            overlap_offset = { content_x + scale(4) + (sub_page and scale(48) or 0), content_header_y },
         },
     }
+    if sub_page then
+        table.insert(content, SettingsBackButton:new{
+            width = scale(48), height = scale(40),
+            callback = function()
+                instance.settings_sub = sub_page.parent
+                context.requestRebuild("ui")
+            end,
+            overlap_offset = { content_x, content_header_y - scale(2) },
+        })
+    end
     local sidebar_cursor = sidebar_list_y
     for _g, group_ids in ipairs(category_groups) do
         local group_items = {}
@@ -5125,6 +5917,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                     width = sidebar_width, height = category_height,
                     callback = function()
                         instance.settings_query = nil
+                        instance.settings_sub = nil
                         instance.settings_category = category.id
                         context.requestRebuild("ui")
                     end,
@@ -5134,7 +5927,7 @@ function DAppManager:_buildSettingsPane(instance, context)
             sidebar_cursor = sidebar_cursor + #group_items * category_height + group_gap
         end
     end
-    if selected_category.id == "display" then
+    if show_preview then
         table.insert(content, SettingsAppearancePreview:new{
             width = content_width, height = preview_height, night_mode = night_mode,
             callback = function() self:toggleNightMode(context) end,
@@ -5174,6 +5967,7 @@ function DAppManager:_buildSettingsPane(instance, context)
                 table.insert(list_entries, {
                     widget = SettingsRow:new{
                         title = row.title, subtitle = row.subtitle, icon = row.icon, value = row.value,
+                        indicator = row.indicator, checked = row.checked == true,
                         enabled = row.enabled == true, show_state = row.show_state ~= false,
                         toggle = row.show_state ~= false, group_position = position, in_card = true,
                         width = content_width, height = row_height, callback = row.callback,
@@ -5185,7 +5979,16 @@ function DAppManager:_buildSettingsPane(instance, context)
             row_index = last_index + 1
         end
     end
-    if selected_category.id == "storage" then
+    if sub_page and sub_page.note then
+        local note = AppDockText.TextBoxWidget:new{
+            text = sub_page.note, face = Font:getFace("smallinfofont", scale(11)), fgcolor = SP.on_variant,
+            width = content_width - scale(24), alignment = "left",
+        }
+        cursor_y = cursor_y + scale(4)
+        table.insert(list_entries, { widget = note, x = scale(12), y = cursor_y })
+        cursor_y = cursor_y + note:getSize().h + scale(8)
+    end
+    if is_storage then
         cursor_y = cursor_y + scale(8)
         table.insert(list_entries, { widget = StorageSummary:new{ width = content_width - scale(12), height = scale(180), segments = storage_segments }, x = scale(6), y = cursor_y })
         cursor_y = cursor_y + scale(188)
@@ -5219,12 +6022,13 @@ function DAppManager:_buildSettingsPane(instance, context)
         high_contrast = accessibility_settings.high_contrast == true,
         workspace_enabled = workspace_settings.restore_enabled == true,
         keyboard_enabled = not self.appdock.getKeyboardEnabled or self.appdock:getKeyboardEnabled(),
-        integrity = selected_category.id == "storage" and self:getIntegrityStatus() or nil,
+        integrity = is_storage and self:getIntegrityStatus() or nil,
         android_style = true,
         has_search = true,
         uses_scroll = true,
         search_query = search_query,
-        has_appearance_preview = selected_category.id == "display",
+        has_appearance_preview = show_preview,
+        sub_page = sub_page and sub_page.title or nil,
     }
     pane[1] = content
     return pane
@@ -5841,7 +6645,12 @@ function DAppHost:init()
     -- Home (fast) / Open apps (slow); otherwise it opens the recent-apps drawer.
     self.ges_events.RevealRecentApps = { GestureRange:new{ ges = "swipe", direction = "north", range = function() return bottomSwipeRange(self.dimen) end } }
     self.ges_events.NavTouchStart = { GestureRange:new{ ges = "touch", range = function() return bottomSwipeRange(self.dimen) end } }
-    self.ges_events.NavBackFromLeft = { GestureRange:new{ ges = "swipe", direction = "east", range = function() return self:_edgeRange("left") end } }
+    -- Swipe in from the left edge: ink-drop help ball (Back stays on the right edge).
+    self.ges_events.InkHelpFromLeft = { GestureRange:new{ ges = "swipe", direction = "east", range = function() return self:_edgeRange("left") end } }
+    -- Speed-independent help trigger: touch in the (wide) left zone, then any rightward drag.
+    self.ges_events.InkHelpTouch = { GestureRange:new{ ges = "touch", range = function() return self:_edgeRange("left") end } }
+    self.ges_events.InkHelpPan = { GestureRange:new{ ges = "pan", range = function() return Geom:new{ x = 0, y = 0, w = self.dimen.w, h = self.dimen.h } end } }
+    self.ges_events.InkHelpRelease = { GestureRange:new{ ges = "pan_release", range = function() return Geom:new{ x = 0, y = 0, w = self.dimen.w, h = self.dimen.h } end } }
     self.ges_events.NavBackFromRight = { GestureRange:new{ ges = "swipe", direction = "west", range = function() return self:_edgeRange("right") end } }
     addHostPageKeyEvents(self)
     self:rebuild()
@@ -5915,7 +6724,7 @@ end
 local NAV_FAST_SWIPE_SECONDS = .35
 
 function DAppHost:_edgeRange(side)
-    local edge = scale(28)
+    local edge = side == "left" and scale(72) or scale(28)
     local bottom = scale(76)
     return Geom:new{
         x = side == "right" and math.max(0, self.dimen.w - edge) or 0,
@@ -5940,8 +6749,11 @@ function DAppHost:goBack()
         if type(handler) == "function" then
             local ok, handled = pcall(handler, instance)
             if ok and handled then
-                self:rebuild(true)
-                UIManager:setDirty(self, "ui")
+                -- "async": the DApp plays its own page transition and rebuilds the host itself.
+                if handled ~= "async" then
+                    self:rebuild(true)
+                    UIManager:setDirty(self, "ui")
+                end
                 return true
             end
         end
@@ -5958,6 +6770,47 @@ function DAppHost:closeCurrent()
         self.manager:closeDApp(ids[1])
         UIManager:nextTick(function() self.manager.appdock:showHome(true) end)
     end
+    return true
+end
+
+function DAppHost:onInkHelpTouch(_, ges)
+    self._help_start = ges and ges.pos and { x = ges.pos.x, y = ges.pos.y } or nil
+    self._help_fired = false
+    return false
+end
+function DAppHost:onInkHelpRelease() self._help_start = nil; return false end
+function DAppHost:onInkHelpPan(_, ges)
+    local st = self._help_start
+    if not st or self._help_fired or not ges or not ges.pos then return false end
+    local dx, dy = ges.pos.x - st.x, math.abs(ges.pos.y - st.y)
+    if dx >= scale(36) and dx > dy then
+        self._help_fired = true
+        self._help_start = nil
+        return self:onInkHelpFromLeft(nil, { pos = { x = st.x, y = st.y } })
+    end
+    return false
+end
+
+function DAppHost:onInkHelpFromLeft(_, ges)
+    if self._help_fired_at and nowSeconds() - self._help_fired_at < 0.6 then return true end
+    self._help_fired_at = nowSeconds()
+    local ok, Ink = pcall(require, "appdock_inkhelp")
+    if not ok then return false end
+    local ids = self.dapp_ids or { self.dapp_id }
+    local id = self.fullscreen_dapp_id or ids[1]
+    if self.split and #ids == 2 and not self.fullscreen_dapp_id and ges and ges.pos
+        and self._split_content_top and self._split_available then
+        local boundary = self._split_content_top + self._split_available * (self.split_ratio or .5)
+        if ges.pos.y > boundary then id = ids[2] end
+    end
+    local manager = self.manager
+    local definition = (manager.definitions and manager.definitions[id]) or (manager.plugin_definitions and manager.plugin_definitions[id])
+    local instance = manager.instances and manager.instances[id]
+    local shown, err = pcall(Ink.show, {
+        id = id, title = definition and definition.title or tostring(id), definition = definition,
+        instance = instance, appdock = manager.appdock, start_y = ges and ges.pos and ges.pos.y,
+    })
+    if not shown then logger.warn("AppDock ink help failed", err) return false end
     return true
 end
 
@@ -6035,6 +6888,10 @@ function DAppHost:rebuild(preserve_active)
     local appbar_height = fullscreen and 0 or (expressive and scale(58) or scale(52))
     local gesture_bar = navigationGesturesEnabled(self)
     local navigation_height = fullscreen and 0 or (gesture_bar and scale(22) or (expressive and scale(58) or scale(50)))
+    local tabs_ok, Tabs = pcall(requireAppDockModule, "appdock_tabbar")
+    local tab_bar = tabs_ok and ids[1] == "settings" and not self.split and not fullscreen
+        and Tabs.enabled(self.manager.appdock)
+    if tab_bar then navigation_height = Tabs.height() end
     local content_top, content_bottom = appbar_height, height - navigation_height
     if not preserve_active then
         for _, pane in ipairs(self.active_panes or {}) do
@@ -6104,12 +6961,14 @@ function DAppHost:rebuild(preserve_active)
         table.insert(chrome, quick_action)
         if PetModule and PetModule.shownAt(self.manager.appdock, "app", ids[1]) and not self.split then
             local pet_size = math.min(scale(48), appbar_height - scale(4))
-            local pet_widget = PetModule.widget(self.manager.appdock, pet_size)
-            pet_widget.overlap_offset = {
-                width - (expressive and scale(52) or scale(46)) - pet_size - scale(8),
-                math.max(scale(2), math.floor((appbar_height - pet_size) / 2)),
-            }
-            table.insert(chrome, pet_widget)
+            local pet_widget = PetModule.safeWidget(self.manager.appdock, pet_size)
+            if pet_widget then
+                pet_widget.overlap_offset = {
+                    width - (expressive and scale(52) or scale(46)) - pet_size - scale(8),
+                    math.max(scale(2), math.floor((appbar_height - pet_size) / 2)),
+                }
+                table.insert(chrome, pet_widget)
+            end
         end
     end
     if expressive and not fullscreen then
@@ -6167,7 +7026,11 @@ function DAppHost:rebuild(preserve_active)
     end
 
     local gesture_nav = navigationGesturesEnabled(self)
-    if not fullscreen and gesture_nav then
+    if tab_bar then
+        local bar = Tabs.widget(self.manager.appdock, "settings", width, self)
+        bar.overlap_offset = { 0, height - navigation_height }
+        table.insert(chrome, bar)
+    elseif not fullscreen and gesture_nav then
         -- Gesture navigation: a thin bar with a pill, no buttons.
         local bar_height = scale(22)
         local bar_y = height - bar_height
@@ -6238,140 +7101,13 @@ function DAppHost:onClose()
     return true
 end
 
-function DAppRecents:init()
-    self.dimen = Screen:getSize()
+function DAppRecents:_bindKeys()
     bindGlobalPageKeys(self)
-    self.ges_events = {
-        TapRecents = { GestureRange:new{ ges = "tap", range = self.dimen } },
-        SwipeRecents = { GestureRange:new{ ges = "swipe", range = self.dimen } },
-    }
-    if not self.manager.appdock:isSimpleModeEnabled("focus_apps") then
-        self.ges_events.RevealRecentApps = { GestureRange:new{ ges = "swipe", direction = "north", range = function() return bottomSwipeRange(self.dimen) end } }
-    end
-    self:build()
 end
 
 function DAppRecents:onBrightnessUp() return DeviceControls.setBrightness(10) ~= nil end
 function DAppRecents:onBrightnessDown() return DeviceControls.setBrightness(-10) ~= nil end
 function DAppRecents:onKeyRepeat(key) return handleGlobalPageKeyRepeat(self, key) end
-
-function RecentThumb:init() self.dimen = Geom:new{ w = self.width, h = self.height } end
-function RecentThumb:getSize() return self.dimen end
-function RecentThumb:paintTo(bb, x, y)
-    self.dimen.x, self.dimen.y = x, y
-    if self.bb then pcall(bb.blitFrom, bb, self.bb, x, y, 0, 0, self.width, self.height) end
-end
-
--- Invisible tap target (the visible shape is drawn separately).
-local TapZone = InputContainer:extend{ width = 0, height = 0, callback = nil }
-function TapZone:init()
-    self.dimen = Geom:new{ w = self.width, h = self.height }
-    self.ges_events = { TapZone = { GestureRange:new{ ges = "tap", range = self.dimen } } }
-end
-function TapZone:getSize() return self.dimen end
-function TapZone:paintTo(bb, x, y)
-    local range = self.ges_events.TapZone[1].range
-    range.x, range.y, range.w, range.h = x, y, self.width, self.height
-    self.dimen.x, self.dimen.y = x, y
-end
-function TapZone:onTapZone()
-    if self.callback then self.callback() end
-    return true
-end
-
-local RC = {
-    card = Glass.solid(Glass.rgba(255, 251, 255, 255, Blitbuffer.COLOR_WHITE)),
-    tile = Glass.solid(Glass.rgba(253, 219, 208, 255, Blitbuffer.COLOR_LIGHT_GRAY)),
-    tile_ink = Glass.solid(Glass.rgba(168, 57, 0, 255, Blitbuffer.COLOR_BLACK)),
-    white = Glass.solid(Glass.COLORS.white),
-    soft = Glass.solid(Glass.COLORS.sub_inactive),
-}
-
-function RecentCard:init()
-    local w, h, header_h = self.width, self.height, self.header_h
-    self.dimen = Geom:new{ w = w, h = h }
-    local pad, gap = scale(8), scale(10)
-    local body_h = h - header_h - gap
-    local icon_size = header_h - scale(10)
-    local tile = FrameContainer:new{
-        width = icon_size, height = icon_size, padding = 0, bordersize = 0,
-        radius = math.floor(icon_size * .3), background = RC.tile,
-        CenterContainer:new{ dimen = Geom:new{ w = icon_size, h = icon_size }, DAppLogo:new{ kind = self.app.logo or "settings", size = math.floor(icon_size * .6), ink = RC.tile_ink } },
-    }
-    local close_size = scale(34)
-    local title_x = icon_size + scale(12)
-    local title = TextWidget:new{
-        text = Theme.fitLabel(self.app.title or "", w - title_x - close_size - scale(10), scale(17), 0),
-        face = Font:getFace("cfont", Theme.adjustText(ACTIVE_APPDOCK, scale(18), scale(13))),
-        fgcolor = RC.white, bold = true, max_width = w - title_x - close_size - scale(10), padding = 0,
-    }
-    local body_entries = {}
-    if self.thumb then
-        body_entries[1] = { widget = RecentThumb:new{ bb = self.thumb.bb, width = self.thumb.w, height = self.thumb.h }, x = pad, y = pad }
-    else
-        local big = math.floor(math.min(w, body_h) * .30)
-        body_entries[1] = { widget = FrameContainer:new{
-            width = big, height = big, padding = 0, bordersize = 0, radius = math.floor(big * .3), background = RC.tile,
-            CenterContainer:new{ dimen = Geom:new{ w = big, h = big }, DAppLogo:new{ kind = self.app.logo or "settings", size = math.floor(big * .6), ink = RC.tile_ink } },
-        }, x = math.floor((w - big) / 2), y = math.floor((body_h - big) / 2) }
-    end
-    local body = FrameContainer:new{
-        width = w, height = body_h, padding = 0, bordersize = self.focused and math.max(2, scale(2)) or 0,
-        color = RC.tile, radius = scale(26), background = RC.card,
-        Layout.FixedStack:new{ width = w, height = body_h, entries = body_entries },
-    }
-    local close_x = w - close_size
-    self.close_rect = { x = close_x, y = math.floor((header_h - close_size) / 2), w = close_size, h = close_size }
-    local entries = {
-        { widget = tile, x = 0, y = math.floor((header_h - icon_size) / 2) },
-        { widget = title, x = title_x, y = math.floor((header_h - title:getSize().h) / 2) },
-        { widget = Glass.Shape:new{ width = close_size, height = close_size, radius = math.floor(close_size / 2), color = Glass.COLORS.glass }, x = close_x, y = self.close_rect.y },
-        { widget = TextWidget:new{ text = "×", face = Font:getFace("cfont", scale(22)), fgcolor = RC.white, bold = true, padding = 0 }, x = close_x + math.floor(close_size / 2) - scale(7), y = self.close_rect.y + math.floor(close_size / 2) - scale(15) },
-        { widget = body, x = 0, y = header_h + gap },
-    }
-    self.layout = { recent_card = true, focused = self.focused, has_thumb = self.thumb ~= nil }
-    self[1] = Layout.FixedStack:new{ width = w, height = h, entries = entries }
-    self.ges_events = {
-        TapRecentCard = { GestureRange:new{ ges = "tap", range = self.dimen } },
-        HoldRecentCard = { GestureRange:new{ ges = "hold", range = self.dimen } },
-        SwipeRecentCard = { GestureRange:new{ ges = "swipe", range = self.dimen } },
-    }
-end
-
-function RecentCard:paintTo(bb, x, y)
-    for _, name in ipairs({ "TapRecentCard", "HoldRecentCard", "SwipeRecentCard" }) do
-        local range = self.ges_events[name][1].range
-        range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h
-    end
-    self.dimen.x, self.dimen.y = x, y
-    return InputContainer.paintTo(self, bb, x, y)
-end
-
-function RecentCard:onTapRecentCard(_, ges)
-    local pos = ges and ges.pos
-    local cr = self.close_rect
-    if pos and cr and pos.x >= self.dimen.x + cr.x - scale(8) and pos.x <= self.dimen.x + cr.x + cr.w + scale(8)
-            and pos.y >= self.dimen.y + cr.y - scale(8) and pos.y <= self.dimen.y + cr.y + cr.h + scale(8) then
-        if self.on_close then self.on_close() end
-    elseif self.on_open then
-        self.on_open()
-    end
-    return true
-end
-
-function RecentCard:onHoldRecentCard()
-    if self.on_hold then self.on_hold() end
-    return true
-end
-
-function RecentCard:onSwipeRecentCard(_, ges)
-    -- Swiping a card up dismisses it, like Android; sideways swipes browse.
-    if ges and ges.direction == "north" then
-        if self.on_close then self.on_close() end
-        return true
-    end
-    return false
-end
 
 function DAppRecents:_dockApps()
     local appdock = self.manager and self.manager.appdock
@@ -6393,194 +7129,12 @@ function DAppRecents:_dockApps()
     return apps
 end
 
--- The band that holds the focused card, its page dots and some spare room.
-function DAppRecents:_cardRect()
-    local m = recentsMetrics(self.dimen.w, self.dimen.h)
-    return { x = 0, y = m.area_top, w = self.dimen.w, h = m.area_bottom - m.area_top + scale(34) }
-end
-
--- Runs `mutate` (which must rebuild the view) and repaints once. The `kind`
--- argument is kept for callers but no longer changes anything.
-function DAppRecents:_transition(_, mutate)
-    mutate()
-    UIManager:setDirty(self, "ui")
-end
-
 function DAppRecents:_closeAll()
     local ids = {}
     for _, app in ipairs(self.manager:getOpenApps()) do ids[#ids + 1] = app.id end
     for _, id in ipairs(ids) do self.manager:closeDApp(id) end
     UIManager:close(self)
     UIManager:nextTick(function() self.manager.appdock:showHome(true) end)
-end
-
-function DAppRecents:build()
-    local width, height = self.dimen.w, self.dimen.h
-    local m = recentsMetrics(width, height)
-    local open_apps = self.manager:getOpenApps()
-    if #open_apps == 0 then self.focus = nil
-    else
-        if not self.focus then
-            self.focus = #open_apps
-            for index, app in ipairs(open_apps) do
-                if app.id == self.manager.active_id then self.focus = index end
-            end
-        end
-        self.focus = math.max(1, math.min(#open_apps, self.focus))
-    end
-    self.hit_rects = {}
-    local function hit(x, y, w, h) self.hit_rects[#self.hit_rects + 1] = Geom:new{ x = x, y = y, w = w, h = h } end
-    -- Transparent root: the blurred backdrop is painted in paintTo().
-    local content = OverlapGroup:new{ dimen = Geom:new{ w = width, h = height }, allow_mirroring = false }
-
-    -- "Close all apps" pill, top right.
-    local label = TextWidget:new{
-        text = _("Close all apps"), face = Font:getFace("cfont", Theme.adjustText(self.manager.appdock, scale(18), scale(13))),
-        fgcolor = RC.white, bold = true, padding = 0,
-    }
-    local sweep = DAppLogo:new{ kind = "sync", size = scale(24), ink = RC.white }
-    local pill_w = scale(18) + scale(24) + scale(12) + label:getSize().w + scale(22)
-    local pill_x = width - m.margin - pill_w
-    table.insert(content, Glass.Shape:new{ width = pill_w, height = m.pill_h, radius = math.floor(m.pill_h / 2), color = Glass.COLORS.glass, overlap_offset = { pill_x, m.pill_y } })
-    sweep.overlap_offset = { pill_x + scale(18), m.pill_y + math.floor((m.pill_h - scale(24)) / 2) }
-    label.overlap_offset = { pill_x + scale(18) + scale(24) + scale(12), m.pill_y + math.floor((m.pill_h - label:getSize().h) / 2) }
-    table.insert(content, sweep)
-    table.insert(content, label)
-    table.insert(content, TapZone:new{
-        width = pill_w, height = m.pill_h,
-        callback = function() self:_closeAll() end,
-        overlap_offset = { pill_x, m.pill_y },
-    })
-    hit(pill_x, m.pill_y, pill_w, m.pill_h)
-
-    -- Carousel with the focused card.
-    if #open_apps == 0 then
-        local empty = TextWidget:new{
-            text = _("No apps are open."), face = Font:getFace("cfont", scale(20)),
-            fgcolor = RC.white, bold = true, padding = 0,
-        }
-        empty.overlap_offset = { math.floor((width - empty:getSize().w) / 2), math.floor((m.area_top + m.area_bottom) / 2) }
-        table.insert(content, empty)
-    else
-        local app = open_apps[self.focus]
-        local entry = self.manager.recent_thumbs and self.manager.recent_thumbs[app.id]
-        if entry and (entry.w ~= m.thumb_w or entry.h ~= m.thumb_h) then entry = nil end
-        local card_x = math.floor((width - m.card_w) / 2)
-        local card_y = m.area_top + math.max(0, math.floor((m.area_bottom - m.area_top - m.card_h) / 2))
-        table.insert(content, RecentCard:new{
-            app = app, thumb = entry, width = m.card_w, height = m.card_h, header_h = m.header_h, focused = true,
-            on_open = function()
-                UIManager:close(self)
-                UIManager:nextTick(function() self.manager:activate(app.id) end)
-            end,
-            on_hold = function() self.manager:showDAppActions(app.id, self) end,
-            on_close = function()
-                self.manager:closeDApp(app.id)
-                self:_transition("fly_up", function()
-                    if self.focus > #self.manager:getOpenApps() then self.focus = #self.manager:getOpenApps() end
-                    self:build()
-                end)
-            end,
-            overlap_offset = { card_x, card_y },
-        })
-        hit(card_x, card_y, m.card_w, m.card_h)
-        -- Page dots under the card.
-        if #open_apps > 1 then
-            local dot, dot_gap = scale(8), scale(12)
-            local total = #open_apps * dot + (#open_apps - 1) * dot_gap
-            local dx = math.floor((width - total) / 2)
-            local dy = card_y + m.card_h + scale(18)
-            for index = 1, #open_apps do
-                local active = index == self.focus
-                local size = active and scale(10) or dot
-                table.insert(content, Glass.Shape:new{
-                    width = size, height = size, radius = math.floor(size / 2),
-                    color = active and Glass.COLORS.white or Glass.COLORS.white_soft,
-                    overlap_offset = { dx + (index - 1) * (dot + dot_gap) - (active and 1 or 0), dy - (active and 1 or 0) },
-                })
-            end
-        end
-    end
-
-    -- Dock: translucent rounded bar with round-cornered tiles.
-    local dock_apps = self:_dockApps()
-    if #dock_apps > 0 then
-        local tile, tile_gap = scale(64), scale(18)
-        local dock_w = #dock_apps * tile + (#dock_apps + 1) * tile_gap
-        local dock_x = math.floor((width - dock_w) / 2)
-        local dock_y = height - m.dock_bottom - m.dock_h
-        table.insert(content, Glass.Shape:new{ width = dock_w, height = m.dock_h, radius = scale(32), color = Glass.COLORS.glass, overlap_offset = { dock_x, dock_y } })
-        hit(dock_x, dock_y, dock_w, m.dock_h)
-        for index, app in ipairs(dock_apps) do
-            local tx = dock_x + tile_gap + (index - 1) * (tile + tile_gap)
-            local ty = dock_y + math.floor((m.dock_h - tile) / 2)
-            table.insert(content, FrameContainer:new{
-                width = tile, height = tile, padding = 0, bordersize = 0, radius = scale(20), background = RC.tile,
-                CenterContainer:new{ dimen = Geom:new{ w = tile, h = tile }, DAppLogo:new{ kind = app.logo or "appdock", size = math.floor(tile * .58), ink = RC.tile_ink } },
-                overlap_offset = { tx, ty },
-            })
-            table.insert(content, TapZone:new{
-                width = tile, height = tile,
-                callback = function() self.manager.appdock:launchApp(app, self) end,
-                overlap_offset = { tx, ty },
-            })
-        end
-    end
-
-    -- Home indicator.
-    local bar_w, bar_h = scale(240), scale(5)
-    table.insert(content, Glass.Shape:new{ width = bar_w, height = bar_h, radius = math.floor(bar_h / 2), color = Glass.COLORS.pager,
-        overlap_offset = { math.floor((width - bar_w) / 2), height - scale(22) } })
-    self.layout = { android_recents = true, card_count = #open_apps, focus = self.focus, dock_count = #dock_apps }
-    self:clear()
-    self[1] = content
-end
-
-function DAppRecents:paintTo(bb, x, y)
-    local range = self.ges_events and self.ges_events.TapRecents and self.ges_events.TapRecents[1].range
-    if range then range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h end
-    -- Blur the screen that was showing before this overlay, once.
-    if not self._backdrop and not self._backdrop_failed then
-        self._backdrop = Glass.buildBackdrop(bb, self.dimen.w, self.dimen.h, x, y)
-        self._backdrop_failed = self._backdrop == nil
-    end
-    local drawn = false
-    if self._backdrop then drawn = pcall(bb.blitFrom, bb, self._backdrop, x, y, 0, 0, self.dimen.w, self.dimen.h) end
-    if not drawn then bb:paintRect(x, y, self.dimen.w, self.dimen.h, Glass.solid(Glass.COLORS.tint)) end
-    return InputContainer.paintTo(self, bb, x, y)
-end
-
-function DAppRecents:onTapRecents(_, ges)
-    local pos = ges and ges.pos
-    if pos then
-        for _, rect in ipairs(self.hit_rects or {}) do
-            if pos:intersectWith(rect) then return true end
-        end
-    end
-    -- Tapping the empty background returns home, like Android.
-    return self:onClose()
-end
-
-function DAppRecents:onSwipeRecents(_, ges)
-    local direction = ges and ges.direction
-    local count = #self.manager:getOpenApps()
-    if count < 2 then return false end
-    local target, kind
-    if direction == "west" then target, kind = math.min(count, (self.focus or 1) + 1), "left"
-    elseif direction == "east" then target, kind = math.max(1, (self.focus or 1) - 1), "right"
-    else return false end
-    if target == self.focus then return true end
-    self:_transition(kind, function()
-        self.focus = target
-        self:build()
-    end)
-    return true
-end
-
-function DAppRecents:onCloseWidget()
-    if self._backdrop and self._backdrop.free then pcall(self._backdrop.free, self._backdrop) end
-    self._backdrop = nil
-    self._backdrop_failed = nil
 end
 
 function DAppRecents:onClose()
@@ -6598,6 +7152,9 @@ end
 -- Rotation (9.6.0): every full-screen host rebuilds itself for the new screen
 -- size (see appdock_rotation.lua). The sheets and drawers are transient, so a
 -- plain rebuild is enough.
+-- InkUI look, gestures and animations of the open-apps screen.
+require("appdock_inkrecents").attach(DAppRecents, recentsMetrics)
+
 Rotation.attach(DAppHost, { relayout = function(self) self:rebuild(true) end })
 Rotation.attach(DAppWindowHost, { relayout = function(self)
     -- Window rectangles are absolute pixels of the old orientation.

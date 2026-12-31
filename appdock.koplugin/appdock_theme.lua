@@ -16,6 +16,20 @@ local MODULE_DIR = (debug.getinfo(1, "S").source:sub(2):match("(.*/)") or "")
 -- (stops + angle, see Theme.normalizeGradient) and a bundled `wallpaper`
 -- (path relative to the plugin folder), exactly like an installed Store design.
 local BUILTIN = {
+    -- Cinnamon: warm paper-beige page with dark cinnamon-brown ink, a playful
+    -- set of pastel tones for the app plates (`tones`), a warm brown hard
+    -- shadow (`shadow`) and a bundled wallpaper of watercolor cinnamon rolls
+    -- that is shown at 50 % opacity (`wallpaper_opacity`) until the reader
+    -- changes it. The bubble-shaped cards come from appdock_skin.lua.
+    -- No gradients, no blur: every surface is a flat fill, so it stays fast.
+    cinnamon = {
+        title = "Cinnamon", primary = "#D9955B",
+        background = "#F4EAD5", text = "#4A2814", button = "#EDBF93", dropdown = "#FBF6EA",
+        shadow = "#B98A62",
+        tones = { "#F6C9A6", "#CBE3C4", "#F8E3A3", "#F3C1CF", "#C3DAF0", "#DCCDF0" },
+        wallpaper = "assets/skin/cinnamon_rolls.png",
+        wallpaper_opacity = 50,
+    },
     -- Aurora (9.6.0): northern lights. Deep night-sky navy that fades through
     -- teal and green into violet, with the same photo as the lockscreen.
     aurora = {
@@ -368,7 +382,8 @@ function Theme.getThemeList(settings)
     end
     table.sort(themes, function(left, right)
         if left.builtin ~= right.builtin then return left.builtin end
-        -- Aurora is the flagship theme of 9.6.0 and leads the list.
+        -- Cinnamon is the default theme and leads the list, Aurora follows.
+        if left.id == "cinnamon" or right.id == "cinnamon" then return left.id == "cinnamon" end
         if left.id == "aurora" or right.id == "aurora" then return left.id == "aurora" end
         return left.title < right.title
     end)
@@ -586,6 +601,15 @@ local function computePalette(appdock)
             gradient = { angle = gradient.angle, stops = safe }
         end
     end
+    -- Optional playful extras of a built-in theme (Cinnamon): a colored hard
+    -- shadow and a list of pastel app-plate tones. Never for Store designs,
+    -- grayscale panels or high contrast.
+    local shadow_hex, tone_sources
+    if not design and definition.background and not high_contrast then
+        shadow_hex = Theme.normalizeHex(definition.shadow)
+        if shadow_hex and night then shadow_hex = mix("#000000", background, .55) end
+        if type(definition.tones) == "table" and Device.screen:isColorEnabled() then tone_sources = definition.tones end
+    end
     local secondary = mix(primary, background, high_contrast and .62 or .42)
     local tertiary = mix(button, background, high_contrast and .72 or .56)
     local surface = high_contrast and background or mix(background, text, .93)
@@ -624,7 +648,25 @@ local function computePalette(appdock)
             end
         end
     end
+    local tones
+    if tone_sources then
+        tones = {}
+        for _, source in ipairs(tone_sources) do
+            local tone_hex = Theme.normalizeHex(source)
+            if tone_hex then
+                if night then tone_hex = mix(tone_hex, background, .28) end
+                tones[#tones + 1] = {
+                    background = color(tone_hex, GRAYS.surface),
+                    foreground = color(roleInk(tone_hex, text), grayscaleInk(tone_hex)),
+                }
+            end
+        end
+        if #tones == 0 then tones = nil end
+    end
     return {
+        shadow = shadow_hex and color(shadow_hex, GRAYS.surface_variant) or nil,
+        shadow_hex = shadow_hex,
+        tones = tones,
         background = color(background, GRAYS.background),
         surface = color(surface, GRAYS.surface),
         surface_variant = color(surface_variant, GRAYS.surface_variant),
@@ -735,6 +777,28 @@ function Theme.getThemeWallpaper(appdock)
     local _, definition = Theme.resolveDefinition(settings)
     if type(definition.wallpaper) ~= "string" or definition.wallpaper == "" then return nil end
     return MODULE_DIR .. definition.wallpaper
+end
+
+-- Opacity (10-100) the active built-in theme wants for its own wallpaper, or
+-- nil. Cinnamon asks for 50; the reader's own choice always overrides it
+-- (see Wallpaper.opacity).
+function Theme.getThemeWallpaperOpacity(appdock)
+    appdock = appdock or bound_appdock
+    local settings = appdock and appdock.settings or nil
+    if Theme.getActiveDesign(settings) then return nil end
+    local _, definition = Theme.resolveDefinition(settings)
+    if type(definition.wallpaper) ~= "string" or definition.wallpaper == "" then return nil end
+    local value = tonumber(definition.wallpaper_opacity)
+    if not value then return nil end
+    return math.max(10, math.min(100, math.floor(value)))
+end
+
+-- True while the built-in Cinnamon theme is the one on screen.
+function Theme.isCinnamon(appdock)
+    appdock = appdock or bound_appdock
+    local settings = appdock and appdock.settings or nil
+    if not settings or Theme.getActiveDesign(settings) then return false end
+    return (Theme.resolveDefinition(settings)) == "cinnamon"
 end
 
 -- Role colors of the active theme as hex strings (see computePalette).

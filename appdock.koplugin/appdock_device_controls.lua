@@ -164,7 +164,7 @@ function Controls.showPowerMenu()
     local dialog
     local function closeThen(callback) return function() UIManager:close(dialog); UIManager:nextTick(callback) end end
     dialog = ButtonDialog:new{ title = _("Power"), buttons = {
-        { { text = _("Restart KOReader"), callback = closeThen(function() if UIManager.restartKOReader then UIManager:restartKOReader() end end) } },
+        { { text = _("Restart DockLauncher"), callback = closeThen(function() if UIManager.restartKOReader then UIManager:restartKOReader() end end) } },
         { { text = _("Power off"), callback = closeThen(function() if UIManager.poweroff_action then UIManager.poweroff_action() else UIManager:broadcastEvent(require("ui/event"):new("PowerOff")) end end) } },
         { { text = _("Restart device"), callback = closeThen(function() if UIManager.reboot_action then UIManager.reboot_action() else UIManager:broadcastEvent(require("ui/event"):new("Reboot")) end end) } },
         { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } },

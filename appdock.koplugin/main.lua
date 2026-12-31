@@ -4,7 +4,7 @@ It exposes selected KOReader plugin menu actions as configurable app tiles.
 --]]--
 
 local MODULE_DIR = (debug.getinfo(1, "S").source:sub(2):match("(.*/)") or "")
-local APPDOCK_RELEASE = "9.13.0"
+local APPDOCK_RELEASE = "10.0.5"
 local AppDockRecovery
 local recovery_context
 do
@@ -41,7 +41,6 @@ local SETUP_ASSISTANT_VERSION = APPDOCK_RELEASE
 
 local DEFAULT_SETTINGS = {
     pinned_apps = {
-        "system:library",
         "dapp:web_browser",
         "dapp:file_manager",
         "dapp:app_store",
@@ -49,14 +48,18 @@ local DEFAULT_SETTINGS = {
         "dapp:youtube",
         "dapp:youtube_shorts",
         "dapp:youtube_music",
+        "dapp:reddit",
         "dapp:draw",
+        "dapp:gallery",
+        "dapp:music_player",
+        "dapp:inkui_manager",
         "dapp:doom",
+        "dapp:blender",
         "dapp:analog_clock",
         "dapp:settings",
+        "dapp:dguard",
         "dapp:help",
         "system:open_apps",
-        "system:menu",
-        "system:history",
         "system:exit",
         "system:manage",
     },
@@ -70,9 +73,10 @@ local DEFAULT_SETTINGS = {
         store_order = {},
     },
     did_seed = false,
-    -- Aurora (9.6.0) is the default theme; aurora_applied marks that a reader's
-    -- one-time switch to it already happened (see _loadSettings).
-    theme = { selected = "aurora", custom = {}, night_mode = false, aurora_applied = true },
+    -- Cinnamon is the default theme; cinnamon_applied marks that a reader's
+    -- one-time switch to it already happened (see _loadSettings). Aurora
+    -- (9.6.0) was the default before and uses aurora_applied the same way.
+    theme = { selected = "cinnamon", custom = {}, night_mode = false, aurora_applied = true, cinnamon_applied = true },
     design = { active_id = nil, installed = {} },
     -- Follow the rotation sensor while AppDock is on screen (Settings > Display).
     rotation = { auto = true },
@@ -85,7 +89,7 @@ local DEFAULT_SETTINGS = {
     notifications = { items = {}, next_id = 0 },
     wallpaper = { enabled = true, path = DEFAULT_WALLPAPER_PATH, source = "appdock_default" },
     lockscreen = { enabled = true, method = "swipe", secret_hash = nil, profile_name = "", profile_image_path = "", clock_style = "standard" },
-    beta = { black_borders = false, keep_wallpaper_original_in_night = false, plugin_dapp_host = false, windows = false, windows_dither = false, manual_app_spacing = false, plugin_custom_logos = false },
+    beta = { black_borders = false, keep_wallpaper_original_in_night = false, plugin_dapp_host = false, windows = false, windows_dither = false, manual_app_spacing = false, plugin_custom_logos = false, plugin_theme_colors = true },
     quick_settings = { tiles = { "wifi", "night", "refresh", "edit", "rotate", "sleep", "power_saving", "wallpaper" } },
     simple_mode = { homescreen = false, quick_settings = false, focus_apps = false },
     workspace = { restore_enabled = false, session = nil },
@@ -109,7 +113,7 @@ local DEFAULT_SETTINGS = {
     file_browser = { sort_category = "all", show_hidden = false, hidden_paths = {} },
     power_saving = false,
     volume_percent = 100,
-    refresh_interval = 60,
+    refresh_interval = 180,
     sleepscreen_enabled = false,
     -- Only a local selection lives in settings; media and presets have their
     -- own bounded registry in the KOReader data directory.
@@ -123,7 +127,7 @@ local DEFAULT_SETTINGS = {
         fps = 12,
         max_duration = 180,
         max_height = 480,
-        dither = "ffmpeg",
+        dither = "bayer",
         color_mode = false,
         color_dither = true,
         shorts_liked_ids = "",
@@ -131,7 +135,7 @@ local DEFAULT_SETTINGS = {
         shorts_liked_profiles = "",
         shorts_interactions = "",
     },
-    layout_version = 28,
+    layout_version = 32,
 }
 
 
@@ -205,9 +209,11 @@ local function normalizeYouTubeSettings(stored)
         fps = (frame_rate and YOUTUBE_FRAME_RATES[frame_rate]) and frame_rate or 12,
         max_duration = (duration and duration >= 0 and duration <= 3600) and math.floor(duration) or 180,
         max_height = (height and YOUTUBE_HEIGHTS[height]) and height or 480,
-        dither = stored.dither == "bayer" and "bayer" or "ffmpeg",
+        dither = (stored.dither == "contrast" or stored.dither == "bright") and stored.dither or "bayer",
         color_mode = stored.color_mode == true,
         color_dither = stored.color_dither ~= false,
+        stream = stored.stream ~= false,
+        stream_save = stored.stream_save ~= false,
         audio_video_delay = (audio_video_delay and audio_video_delay >= 0 and audio_video_delay <= 60)
             and audio_video_delay or 0,
         -- Shorts keeps recommendation signals compact and local. The DApp
@@ -223,18 +229,36 @@ end
 function AppDock:init()
     -- 9.11.0: slow-step profiler (appdock_perf.log in the KOReader data dir).
     pcall(function() require("appdock_prof").install() end)
+    -- 9.14.0: force LuaJIT, keep the CPU off powersave, non-blocking Wi-Fi.
+    pcall(function() require("appdock_font").install() end)
+    pcall(function() require("appdock_boost").install() end)
+    pcall(function() require("appdock_wifi").install() end)
     pcall(function() require("appdock_theme").bind(self) end)
     pcall(function() require("appdock_rotation").bind(self) end)
     self:_loadSettings()
+    pcall(function() require("appdock_logoset").bind(self) end)
+    pcall(self._restartWallpaperRotation, self)
+    pcall(function() require("appdock_effects").install(self) end)
+    pcall(function()
+        local Volume = require("appdock_volume")
+        Volume.load(self.settings.volume_percent)
+        Volume.setPersist(function(value)
+            self.settings.volume_percent = value
+            self:_saveSettings()
+        end)
+    end)
     if self.ui and self.ui.menu and self.ui.menu.registerToMainMenu then
         self.ui.menu:registerToMainMenu(self)
     end
+    self:_bindDGuard()
     self:_scheduleScreenRefresh()
     self:_scheduleDAppTasks()
     self:_scheduleChargePoll()
     -- Health & reading: eye-protection schedule, statistics, reminders.
     local health_ok, Health = pcall(require, "appdock_health")
     if health_ok and Health and Health.attach then pcall(Health.attach, self) end
+    -- Wecker/Timer laufen unabhaengig von der Uhr-App.
+    pcall(function() require("appdock_clock").start(self) end)
     UIManager:nextTick(function()
         local manager = self:getDAppManager()
         if manager and manager.runPermittedAutostarts then manager:runPermittedAutostarts() end
@@ -254,7 +278,11 @@ function AppDock:init()
                     end
                 end)
             end
-            if self.settings.launch_on_start and not restored then
+            -- DockLauncher: the host always opens AppDock on start; the
+            -- "launch on start" switch only matters inside stock KOReader,
+            -- and never while a book is open.
+            local is_dock_host = type(self.ui) == "table" and self.ui.is_dock_host == true
+            if (is_dock_host or (self.settings.launch_on_start and not self:_isReading())) and not restored then
                 self:showHome(false, function() UIManager:nextTick(finish_startup) end)
             else
                 UIManager:nextTick(finish_startup)
@@ -390,20 +418,34 @@ function AppDock:_scheduleChargePoll()
 end
 
 function AppDock:onSuspend()
+    -- Nothing in here may raise: an error inside a Suspend handler takes the
+    -- whole reader down right as it goes to sleep.
+    pcall(function() require("appdock_boost").restore() end)
+    pcall(function() require("appdock_smooth").pause() end)
     healthCall(self, "onSuspend")
-    self:closeStandby()
+    pcall(function() require("appdock_clock").onSuspend() end)
+    pcall(self.closeStandby, self)
     if self.settings.sleepscreen_enabled then
         local ok, SleepScreen = pcall(require, "appdock_sleepscreen")
-        if ok and SleepScreen and SleepScreen.show then SleepScreen.show(self) end
+        if ok and SleepScreen and SleepScreen.show then
+            local shown, err = pcall(SleepScreen.show, self)
+            if not shown then logger.warn("AppDock: sleep screen failed: " .. tostring(err)) end
+        end
     end
     -- Lock only after an actual device suspend/resume cycle. Normal DApp
     -- navigation must not be mistaken for a fresh AppDock entry.
     self._lock_after_resume = true
-    if self.dapp_manager and self.dapp_manager.captureWorkspace then self.dapp_manager:captureWorkspace() end
+    if self.dapp_manager and self.dapp_manager.captureWorkspace then
+        pcall(self.dapp_manager.captureWorkspace, self.dapp_manager)
+    end
 end
 
 function AppDock:onResume()
+    pcall(self._restartWallpaperRotation, self)
+    pcall(function() require("appdock_boost").apply() end)
+    pcall(function() require("appdock_smooth").resume() end)
     healthCall(self, "onResume")
+    pcall(function() require("appdock_clock").onResume() end)
     local ok, SleepScreen = pcall(require, "appdock_sleepscreen")
     if ok and SleepScreen and SleepScreen.close then SleepScreen.close() end
     if not self._lock_after_resume then return end
@@ -443,7 +485,7 @@ function AppDock:_loadSettings()
             store_order = {},
         }),
         did_seed = stored.did_seed or false,
-        theme = tableValue(stored.theme, { selected = "aurora", custom = {}, night_mode = false, aurora_applied = true }),
+        theme = tableValue(stored.theme, { selected = "cinnamon", custom = {}, night_mode = false, aurora_applied = true, cinnamon_applied = true }),
         rotation = tableValue(stored.rotation, { auto = true }),
         design = tableValue(stored.design, { active_id = nil, installed = {} }),
         plugin_logos = tableValue(stored.plugin_logos),
@@ -455,14 +497,18 @@ function AppDock:_loadSettings()
         wallpaper = tableValue(stored.wallpaper, { enabled = true, path = DEFAULT_WALLPAPER_PATH, source = "appdock_default" }),
         lockscreen = tableValue(stored.lockscreen, { enabled = true, method = "swipe", secret_hash = nil, profile_name = "", profile_image_path = "", clock_style = "standard" }),
         standby = tableValue(stored.standby, { mode = "ask" }),
-        beta = tableValue(stored.beta, { black_borders = false, keep_wallpaper_original_in_night = false, plugin_dapp_host = false, windows = false, windows_dither = false, manual_app_spacing = false, plugin_custom_logos = false }),
+        beta = tableValue(stored.beta, { black_borders = false, keep_wallpaper_original_in_night = false, plugin_dapp_host = false, windows = false, windows_dither = false, manual_app_spacing = false, plugin_custom_logos = false, plugin_theme_colors = true }),
         quick_settings = tableValue(stored.quick_settings, { tiles = copyArray(DEFAULT_SETTINGS.quick_settings.tiles) }),
         simple_mode = tableValue(stored.simple_mode, { homescreen = false, quick_settings = false, focus_apps = false }),
         features = tableValue(stored.features, {}),
+        inkui = tableValue(stored.inkui, { logo_set = "cinnamon", glow = "off", anim_speed = "normal" }),
+        homescreen = tableValue(stored.homescreen, { type = "classic" }),
         workspace = tableValue(stored.workspace, { restore_enabled = false, session = nil }),
         accessibility = tableValue(stored.accessibility, { text_scale = 1, high_contrast = false }),
         navigation = tableValue(stored.navigation, { mode = "buttons" }),
         dapp_permissions = tableValue(stored.dapp_permissions),
+        -- DGuard state (scan results, baseline, quarantine). Never synced to the cloud.
+        dguard = tableValue(stored.dguard),
         widget_generator = tableValue(stored.widget_generator, { items = {}, next_id = 0 }),
         tbs_account = tableValue(stored.tbs_account, { enabled = false, username = "", display_name = "" }),
         setup_assistant = tableValue(stored.setup_assistant, { offered_version = "", completed_version = "" }),
@@ -543,10 +589,9 @@ function AppDock:_loadSettings()
         end
     end
     if self.settings.layout_version < 22 then
-        -- Existing releases defaulted every installation to Lua Bayer
-        -- dithering. FFmpeg's native monochrome conversion is materially faster;
-        -- users can still switch back to Bayer from YouTube settings.
-        self.settings.youtube.dither = "ffmpeg"
+        -- Historic step. Many ffmpeg builds have no usable 1-bit output, so the
+        -- AppDock converter is the only path now ("ffmpeg" is no longer valid).
+        self.settings.youtube.dither = "bayer"
     end
     if self.settings.layout_version < 23 then
         -- Offer the new built-in drawing app once without disturbing user order.
@@ -621,6 +666,62 @@ function AppDock:_loadSettings()
             table.insert(self.settings.pinned_apps, insert_at or (#self.settings.pinned_apps + 1), "dapp:dockai")
         end
     end
+    if self.settings.layout_version < 29 then
+        -- Reddit DApp: pinned once after YouTube Music; the reader can move or hide it.
+        local pinned_reddit = false
+        for _, app_id in ipairs(self.settings.pinned_apps) do
+            if app_id == "dapp:reddit" then pinned_reddit = true; break end
+        end
+        if not pinned_reddit then
+            local insert_at
+            for index, app_id in ipairs(self.settings.pinned_apps) do
+                if app_id == "dapp:youtube_music" then insert_at = index + 1; break end
+            end
+            table.insert(self.settings.pinned_apps, insert_at or (#self.settings.pinned_apps + 1), "dapp:reddit")
+        end
+    end
+    if self.settings.layout_version < 30 then
+        -- Gallery DApp: pinned once after Draw; the reader can move or hide it.
+        local pinned_gallery = false
+        for _, app_id in ipairs(self.settings.pinned_apps) do
+            if app_id == "dapp:gallery" then pinned_gallery = true; break end
+        end
+        if not pinned_gallery then
+            local insert_at
+            for index, app_id in ipairs(self.settings.pinned_apps) do
+                if app_id == "dapp:draw" then insert_at = index + 1; break end
+            end
+            table.insert(self.settings.pinned_apps, insert_at or (#self.settings.pinned_apps + 1), "dapp:gallery")
+        end
+    end
+    if self.settings.layout_version < 31 then
+        -- Music DApp: pinned once after the Gallery; the reader can move or hide it.
+        local pinned_music = false
+        for _, app_id in ipairs(self.settings.pinned_apps) do
+            if app_id == "dapp:music_player" then pinned_music = true; break end
+        end
+        if not pinned_music then
+            local insert_at
+            for index, app_id in ipairs(self.settings.pinned_apps) do
+                if app_id == "dapp:gallery" then insert_at = index + 1; break end
+            end
+            table.insert(self.settings.pinned_apps, insert_at or (#self.settings.pinned_apps + 1), "dapp:music_player")
+        end
+    end
+    if self.settings.layout_version < 32 then
+        -- InkUI Manager: pinned once before Settings; the reader can move or hide it.
+        local pinned = false
+        for _, app_id in ipairs(self.settings.pinned_apps) do
+            if app_id == "dapp:inkui_manager" then pinned = true; break end
+        end
+        if not pinned then
+            local insert_at
+            for index, app_id in ipairs(self.settings.pinned_apps) do
+                if app_id == "dapp:settings" then insert_at = index; break end
+            end
+            table.insert(self.settings.pinned_apps, insert_at or (#self.settings.pinned_apps + 1), "dapp:inkui_manager")
+        end
+    end
     -- Folder ids share the same ordered list as apps, so normalize it after
     -- all legacy app migrations have finished. This also removes malformed
     -- group records before they can occupy an invisible grid cell.
@@ -639,8 +740,8 @@ function AppDock:_loadSettings()
     self.settings.widgets.hint = nil
     self.settings.widgets.store = tableValue(self.settings.widgets.store)
     self.settings.widgets.store_order = copyArray(self.settings.widgets.store_order)
-    self.settings.theme = self.settings.theme or { selected = "aurora", custom = {} }
-    self.settings.theme.selected = self.settings.theme.selected or "aurora"
+    self.settings.theme = self.settings.theme or { selected = "cinnamon", custom = {} }
+    self.settings.theme.selected = self.settings.theme.selected or "cinnamon"
     self.settings.theme.custom = tableValue(self.settings.theme.custom)
     self.settings.theme.night_mode = self.settings.theme.night_mode == true
     self.settings.skin = require("appdock_skin").normalize(self.settings.skin)
@@ -670,6 +771,16 @@ function AppDock:_loadSettings()
     if self.settings.theme.aurora_applied ~= true then
         self.settings.theme.aurora_applied = true
         self.settings.theme.selected = "aurora"
+        self.settings.theme.night_mode = false
+        self.settings.design.active_id = nil
+    end
+    -- Cinnamon becomes the default theme: everybody who updates lands on it
+    -- exactly once (same rules as the Aurora switch above); afterwards the
+    -- choice is the reader's. The theme's wallpaper only shows while the
+    -- reader has no wallpaper of their own.
+    if self.settings.theme.cinnamon_applied ~= true then
+        self.settings.theme.cinnamon_applied = true
+        self.settings.theme.selected = "cinnamon"
         self.settings.theme.night_mode = false
         self.settings.design.active_id = nil
     end
@@ -732,6 +843,7 @@ function AppDock:_loadSettings()
     self.settings.beta.windows_dither = self.settings.beta.windows_dither == true
     self.settings.beta.manual_app_spacing = self.settings.beta.manual_app_spacing == true
     self.settings.beta.plugin_custom_logos = self.settings.beta.plugin_custom_logos == true
+    self.settings.beta.plugin_theme_colors = self.settings.beta.plugin_theme_colors ~= false
     self.settings.quick_settings = self.settings.quick_settings or {}
     self.settings.quick_settings.tiles = copyArray(self.settings.quick_settings.tiles or DEFAULT_SETTINGS.quick_settings.tiles)
     self.settings.simple_mode = self.settings.simple_mode or {}
@@ -838,6 +950,20 @@ function AppDock:_loadSettings()
     while #normalized_notifications > 50 do table.remove(normalized_notifications) end
     self.settings.notifications.items = normalized_notifications
     self:_saveSettings()
+end
+
+-- DGuard (protection component): keeps its tile pinned and schedules the
+-- startup scan. A failure here must never keep AppDock from starting.
+function AppDock:_bindDGuard()
+    local ok, DGuard = pcall(require, "appdock_dguard")
+    if not ok or type(DGuard) ~= "table" or type(DGuard.bind) ~= "function" then
+        logger.warn("AppDock: DGuard could not be loaded:", tostring(DGuard))
+        return false
+    end
+    self.dguard = DGuard
+    local bound, err = pcall(DGuard.bind, self)
+    if not bound then logger.warn("AppDock: DGuard bind failed:", tostring(err)) end
+    return bound
 end
 
 function AppDock:_saveSettings()
@@ -1115,6 +1241,30 @@ function AppDock:setWallpaper(path, enabled)
     return self.settings.wallpaper.enabled
 end
 
+--- Interval change of the wallpaper (InkUI Manager). The slot follows the clock;
+--- the home screen is rebuilt when the slot changes.
+function AppDock:_restartWallpaperRotation()
+    if self._wp_tick then UIManager:unschedule(self._wp_tick); self._wp_tick = nil end
+    local ok, Wallpaper = pcall(require, "appdock_wallpaper")
+    if not ok then return end
+    local slot = Wallpaper.rotationSlot(self.settings)
+    if not slot then return end
+    self._wp_slot = slot
+    self._wp_tick = function()
+        self._wp_tick = nil
+        local now_slot = Wallpaper.rotationSlot(self.settings)
+        if now_slot and now_slot ~= self._wp_slot then
+            self._wp_slot = now_slot
+            local home = self._home_screen
+            local top = UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget()
+            if home and top == home and home.relayout then pcall(home.relayout, home) ; UIManager:setDirty(home, "ui") end
+        end
+        self:_restartWallpaperRotation()
+    end
+    local minutes = math.max(1, math.floor(tonumber(self.settings.wallpaper.rotate.minutes) or 30))
+    UIManager:scheduleIn(math.max(30, math.min(300, minutes * 15)), self._wp_tick)
+end
+
 function AppDock:getActiveDesign()
     local Theme = require("appdock_theme")
     return Theme.getActiveDesign(self.settings)
@@ -1198,7 +1348,7 @@ function AppDock:uninstallStoreDesign(id)
 end
 
 function AppDock:setBetaOption(key, enabled)
-    if key ~= "black_borders" and key ~= "keep_wallpaper_original_in_night" and key ~= "plugin_dapp_host" and key ~= "windows" and key ~= "windows_dither" and key ~= "manual_app_spacing" and key ~= "plugin_custom_logos" then return false end
+    if key ~= "black_borders" and key ~= "keep_wallpaper_original_in_night" and key ~= "plugin_dapp_host" and key ~= "windows" and key ~= "windows_dither" and key ~= "manual_app_spacing" and key ~= "plugin_custom_logos" and key ~= "plugin_theme_colors" then return false end
     self.settings.beta[key] = enabled == true
     self:_saveSettings()
     return true
@@ -1346,6 +1496,7 @@ local SIMPLE_MODE_APP_IDS = {
     ["system:exit"] = true,
     ["dapp:settings"] = true,
     ["dapp:file_manager"] = true,
+    ["dapp:dguard"] = true,
     ["dapp:dreader"] = true,
     ["dapp:book_translator"] = true,
     ["dapp:web_browser"] = true,
@@ -1595,9 +1746,23 @@ function AppDock:_scheduleScreenRefresh()
         -- A periodic full refresh is deliberate on E-Ink: it clears ghosting
         -- and refreshes static status content. Interactive controls use their
         -- own regional fast refreshes instead.
-        UIManager:setDirty("all", "full")
-        if UIManager.forceRePaint then UIManager:forceRePaint() end
-        UIManager:scheduleIn(math.max(self:getRefreshInterval(), self.settings.power_saving and 180 or 0), self._screen_refresh_tick)
+        -- Performance: a full-screen flash on a color panel takes seconds, so
+        -- it only runs while the homescreen itself is on top and the user has
+        -- been idle for a moment. Inside a book or another app it was just
+        -- a periodic stall (and a wasted repaint of everything).
+        local interval = math.max(self:getRefreshInterval(), self.settings.power_saving and 180 or 0)
+        local home = self._home_screen
+        local top = UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget()
+        local idle = 99
+        local okb, Boost = pcall(require, "appdock_boost")
+        if okb and type(Boost) == "table" and Boost.idleSeconds then idle = Boost.idleSeconds() end
+        if home and top == home and idle >= 4 then
+            UIManager:setDirty("all", "full")
+            if UIManager.forceRePaint then UIManager:forceRePaint() end
+        elseif home and top == home then
+            interval = 5 -- user is touching the screen: try again shortly
+        end
+        UIManager:scheduleIn(interval, self._screen_refresh_tick)
     end
     UIManager:scheduleIn(math.max(self:getRefreshInterval(), self.settings.power_saving and 180 or 0), self._screen_refresh_tick)
 end
@@ -1619,12 +1784,13 @@ function AppDock:_scheduleDAppTasks()
 end
 
 function AppDock:onCloseWidget()
+    pcall(function() require("appdock_boost").restore() end)
     healthCall(self, "detach")
     -- Background music must not outlive the plugin.
     local media_ok, Media = pcall(require, "appdock_media")
     if media_ok and Media and Media.stop then pcall(Media.stop) end
-    if self.dapp_manager and self.dapp_manager.stopBackgroundJobs then self.dapp_manager:stopBackgroundJobs() end
-    if self.dapp_manager and self.dapp_manager.captureWorkspace then self.dapp_manager:captureWorkspace() end
+    if self.dapp_manager and self.dapp_manager.stopBackgroundJobs then pcall(self.dapp_manager.stopBackgroundJobs, self.dapp_manager) end
+    if self.dapp_manager and self.dapp_manager.captureWorkspace then pcall(self.dapp_manager.captureWorkspace, self.dapp_manager) end
     local account_ok, Account = pcall(require, "appdock_tbs_account")
     if account_ok and Account and Account.cancelQueuedSync then pcall(Account.cancelQueuedSync, self) end
     if self._screen_refresh_tick then
@@ -1632,7 +1798,7 @@ function AppDock:onCloseWidget()
     end
     if self._dapp_task_tick then UIManager:unschedule(self._dapp_task_tick) end
     if self._charge_poll then UIManager:unschedule(self._charge_poll) end
-    self:closeStandby()
+    pcall(self.closeStandby, self)
 end
 
 function AppDock:addToMainMenu(menu_items)
@@ -1675,6 +1841,15 @@ function AppDock:exitToKOReader(home)
         self._exited = true
         local target = home or self._home_screen
         if target then pcall(UIManager.close, UIManager, target) end
+        if type(self.ui) == "table" and self.ui.is_dock_host then
+            -- DockLauncher has nothing behind AppDock: Exit leaves the app
+            -- (back to the e-reader's own home screen).
+            UIManager:nextTick(function()
+                local Event = require("ui/event")
+                UIManager:broadcastEvent(Event:new("Exit"))
+            end)
+            return
+        end
         UIManager:nextTick(function()
             UIManager:setDirty("all", "full")
             if UIManager.forceRePaint then pcall(UIManager.forceRePaint, UIManager) end
@@ -1695,6 +1870,7 @@ end
 
 function AppDock:showHome(skip_lock, on_ready)
     self._exited = false
+    pcall(function() require("appdock_anim").appdock = self end)
     if not skip_lock then
         local ok, LockScreen = pcall(require, "appdock_lockscreen")
         if ok and LockScreen and LockScreen.show then
@@ -1704,8 +1880,9 @@ function AppDock:showHome(skip_lock, on_ready)
             if shown then return end
         end
     end
-    if not self._boot_shown then
+    if not self._boot_shown and not AppDock._boot_shown_in_process then
         self._boot_shown = true
+        AppDock._boot_shown_in_process = true
         local ok, Boot = pcall(require, "appdock_boot")
         if ok and Boot and Boot.show then
             -- Modules the homescreen needs are loaded while the boot frames
@@ -1717,11 +1894,20 @@ function AppDock:showHome(skip_lock, on_ready)
                 function() require("appdock_homescreen") end,
                 function() self:getDAppManager() end,
                 function() require("appdock_quicksettings") end,
+                function() self:getPluginApps() end,
+                function() require("appdock_features") end,
+                function() require("appdock_skin") end,
+                function() require("appdock_gradient") end,
+                function() require("appdock_dialogs") end,
             }
-            Boot.show(function() self:showHome(true, on_ready) end, preload)
+            local ffmpeg_path = ""
+            pcall(function() ffmpeg_path = self:getYouTubeSettings().ffmpeg_path or "" end)
+            Boot.show(function() self:showHome(true, on_ready) end, preload, ffmpeg_path)
             return
         end
     end
+    -- Plugin users are offered DockLauncher a few seconds after the homescreen.
+    pcall(function() require("appdock_promo").schedule(self) end)
     local HOME_FILE = MODULE_DIR .. "appdock_homescreen.lua"
     local loaded, HomeScreen = xpcall(require, debug.traceback, "appdock_homescreen")
     if loaded and type(HomeScreen) ~= "table" then
@@ -1755,7 +1941,10 @@ function AppDock:showHome(skip_lock, on_ready)
         logger.err("AppDock: showing the homescreen failed:\n" .. tostring(show_err))
         return self:_showSafeError(_("AppDock homescreen could not be shown safely."))
     end
+    self._last_home = home   -- the lockscreen fades into it (appdock_lockscreen _unlock)
     if on_ready then UIManager:nextTick(on_ready) end
+    -- Parse the big app modules while the device is idle (see appdock_smooth).
+    pcall(function() require("appdock_smooth").warmup(self) end)
     return true
 end
 
@@ -1789,41 +1978,12 @@ end
 function AppDock:getSystemApps()
     return {
         {
-            id = "system:library",
-            title = _("Library"),
-            subtitle = _("Return to the file manager"),
-            callback = function()
-                if self.ui.showFileManager then
-                    self.ui:showFileManager()
-                else
-                    UIManager:show(InfoMessage:new{
-                        text = _("The library is already available from KOReader's main menu."),
-                    })
-                end
-            end,
-        },
-        {
-            id = "system:menu",
-            title = _("Menu"),
-            subtitle = _("Open KOReader main menu"),
-            callback = function()
-                if self.ui.menu and self.ui.menu.onShowMenu then
-                    self.ui.menu:onShowMenu()
-                end
-            end,
-        },
-        {
-            id = "system:history",
-            title = _("History"),
-            subtitle = _("Recently opened books"),
-            callback = function()
-                if self.ui.history and self.ui.history.onShowHist then
-                    self.ui.history:onShowHist()
-                else
-                    UIManager:show(InfoMessage:new{
-                        text = _("Reading history is unavailable in this context."),
-                    })
-                end
+            id = "system:games",
+            title = _("Games Hub"),
+            subtitle = _("Your installed games"),
+            logo = "minecraft",
+            callback = function(home)
+                require("appdock_gameshub").open(self, home)
             end,
         },
         {
@@ -1837,7 +1997,7 @@ function AppDock:getSystemApps()
         {
             id = "system:exit",
             title = _("Exit"),
-            subtitle = _("Close AppDock and return to KOReader"),
+            subtitle = _("Close DockLauncher and return to the reader's home"),
             logo = "power",
             callback = function(home)
                 self:exitToKOReader(home)
@@ -1901,6 +2061,7 @@ function AppDock:_makePluginApp(plugin_module)
         subtitle = type(plugin_module.description) == "string" and plugin_module.description or plugin_module.name,
         actions = actions,
         instance = instance,
+        path = plugin_module.path,
         custom_logo_path = self:getPluginLogo("plugin:" .. plugin_module.name),
         buildAppDockPane = type(instance.buildAppDockPane) == "function" and instance.buildAppDockPane or nil,
     }
@@ -1918,21 +2079,51 @@ end
 -- Building plugin apps calls every plugin's addToMainMenu(), which is slow and
 -- was repeated several times per homescreen build. The result is cached for a
 -- short time; the cache is dropped whenever a plugin logo changes.
-local PLUGIN_APPS_TTL = 30
+-- Installed plugins do not change while KOReader runs, and rebuilding this list
+-- calls every plugin's addToMainMenu(); 30 s meant a stall on most homescreen
+-- page swipes. It is also warmed up while the boot frames are shown.
+local PLUGIN_APPS_TTL = 900
 
 function AppDock:invalidatePluginApps()
     self._plugin_apps_cache = nil
 end
 
+function AppDock:refreshPluginAppsLater()
+    -- Rebuild the plugin list while the device is idle; the old list keeps
+    -- serving the homescreen until the new one is ready.
+    local ok = pcall(self._buildPluginApps, self, true)
+    return ok
+end
+
 function AppDock:getPluginApps()
     local now = os.time()
     local cache = self._plugin_apps_cache
-    if cache and now - cache.time < PLUGIN_APPS_TTL and now >= cache.time then
+    if cache and now >= cache.time then
         for _, app in ipairs(cache.apps) do
             app.custom_logo_path = self:getPluginLogo(app.id)
         end
+        if now - cache.time >= PLUGIN_APPS_TTL and not self._plugin_apps_refresh_queued then
+            -- Stale: never stall a swipe for it. Serve the old list and
+            -- refresh in the background.
+            self._plugin_apps_refresh_queued = true
+            local ok, Smooth = pcall(require, "appdock_smooth")
+            if ok and Smooth and Smooth.idle then
+                Smooth.idle("plugin apps refresh", function()
+                    self._plugin_apps_refresh_queued = nil
+                    self:refreshPluginAppsLater()
+                end)
+            else
+                self._plugin_apps_refresh_queued = nil
+                return self:_buildPluginApps()
+            end
+        end
         return cache.apps
     end
+    return self:_buildPluginApps()
+end
+
+function AppDock:_buildPluginApps()
+    local now = os.time()
     local apps = {}
     local loaded, plugins = pcall(PluginLoader.loadPlugins, PluginLoader)
     if not loaded or type(plugins) ~= "table" then return apps end
@@ -2045,6 +2236,17 @@ end
 
 function AppDock:getPinnedApps(catalog)
     if type(catalog) ~= "table" then catalog = self:getAppCatalog() end
+    -- Games live in the Games Hub, not on the homescreen.
+    local Hub = require("appdock_gameshub")
+    local pins, changed = self.settings.pinned_apps, false
+    for i = #pins, 1, -1 do
+        if Hub.isGame(self, pins[i]) then table.remove(pins, i); changed = true end
+    end
+    if not self.settings.did_games_hub then
+        table.insert(pins, 1, "system:games")
+        self.settings.did_games_hub, changed = true, true
+    end
+    if changed then self:_saveSettings() end
     if self:_normalizePinnedGroups(catalog) then
         self:_saveSettings()
     end
@@ -2055,7 +2257,7 @@ function AppDock:getPinnedApps(catalog)
             local members = {}
             for _, app_id in ipairs(record and record.apps or {}) do
                 local app = catalog[app_id]
-                if app and self:isSimpleModeAppAllowed(app) then members[#members + 1] = app end
+                if app and not Hub.isGame(self, app_id) and self:isSimpleModeAppAllowed(app) then members[#members + 1] = app end
             end
             if #members > 0 then
                 table.insert(apps, {
@@ -2077,6 +2279,12 @@ end
 function AppDock:_recordRecentApp(app)
     if type(app) ~= "table" or type(app.id) ~= "string" or app.id == "" then return false end
     if app.id == "system:manage" or app.id == "system:open_apps" or app.id == "system:exit" then return false end
+
+    if require("appdock_gameshub").isGame(self, app.id) then
+        self.settings.last_game = app.id
+        self.settings.game_times = self.settings.game_times or {}
+        self.settings.game_times[app.id] = os.time()
+    end
 
     local recent, seen = { app.id }, { [app.id] = true }
     for _, app_id in ipairs(self.settings.recent_apps or {}) do
@@ -2142,6 +2350,11 @@ end
 
 function AppDock:togglePinned(app_id)
     if not AppDockGroups.isValidAppId(app_id) or AppDockGroups.isGroupId(app_id) then return false end
+    -- DGuard is a system component: its tile cannot be removed from the homescreen.
+    if app_id == "dapp:dguard" then
+        UIManager:show(InfoMessage:new{ text = _("DGuard is a system component and stays on the homescreen."), duration = 3 })
+        return true
+    end
     for index, pinned_id in ipairs(self.settings.pinned_apps) do
         if pinned_id == app_id then
             table.remove(self.settings.pinned_apps, index)
@@ -2445,7 +2658,26 @@ function AppDock:_launchPluginAction(app, action)
     })
 end
 
+-- Starts an app. The logo animation (appdock_effects) plays first for apps
+-- that leave the homescreen; the real start happens when it is done.
 function AppDock:launchApp(app, home)
+    local stays = app.id == "system:manage" or app.id == "system:open_apps" or app.id == "system:exit" or app.id == "system:games"
+    local menu = app.actions and #app.actions > 1
+    if not stays and not menu and not self._launch_anim_running and home then
+        local ok, Effects = pcall(require, "appdock_effects")
+        if ok and Effects.launchEnabled(self) and self:isSimpleModeAppAllowed(app) then
+            self._launch_anim_running = true
+            Effects.playLaunch(self, app, home, function()
+                self._launch_anim_running = false
+                self:_launchAppNow(app, home)
+            end)
+            return true
+        end
+    end
+    return self:_launchAppNow(app, home)
+end
+
+function AppDock:_launchAppNow(app, home)
     if not self:isSimpleModeAppAllowed(app) then
         UIManager:show(InfoMessage:new{ text = _("This app is hidden by Simple Mode. Disable Quick find in Settings to use it again.") })
         return false
@@ -2465,7 +2697,7 @@ function AppDock:launchApp(app, home)
 
     -- These stay on the homescreen while they run (the dialogs open above it,
     -- and Exit plays its power-off animation before closing it).
-    if app.id == "system:manage" or app.id == "system:open_apps" or app.id == "system:exit" then
+    if app.id == "system:manage" or app.id == "system:open_apps" or app.id == "system:exit" or app.id == "system:games" then
         app.callback(home)
         return
     end

@@ -39,6 +39,7 @@ Skin.KINDS = { "app", "info", "widget" }
 -- Shapes the reader can pick. `circle` only makes sense for square plates.
 Skin.SHAPES = {
     { id = "rounded", title = "Rounded" },
+    { id = "bubble", title = "Bubble (extra round)" },
     { id = "square", title = "Square" },
     { id = "chamfer", title = "Chamfer (cut corners)" },
     { id = "cyber", title = "Cyber (diagonal cut)" },
@@ -54,6 +55,9 @@ for _, shape in ipairs(Skin.SHAPES) do SHAPE_IDS[shape.id] = true end
 
 -- What the Cyber theme uses while a kind is left on "theme".
 local CYBER_SHAPE = { app = "cyber", info = "chamfer", widget = "cyber" }
+-- What the Cinnamon theme uses while a kind is left on "theme": soft, playful
+-- bubbles with colored plates and a warm hard shadow (see Skin.resolve).
+local CINNAMON_SHAPE = { app = "bubble", info = "bubble", widget = "bubble" }
 
 Skin.DIM_STEPS = { 0, 25, 50, 75 }
 
@@ -110,6 +114,14 @@ function Skin.isCyberActive(appdock)
     return selected == "cyber"
 end
 
+-- Cinnamon look: only for the built-in theme, never over a Store design.
+function Skin.isCinnamonActive(appdock)
+    local settings = appdock and appdock.settings or nil
+    if not settings then return false end
+    if Theme.getActiveDesign(settings) then return false end
+    return (Theme.resolveDefinition(settings)) == "cinnamon"
+end
+
 local function readable(path)
     local file = io.open(path, "rb")
     if not file then return false end
@@ -123,23 +135,31 @@ function Skin.resolve(appdock, kind)
     local skin = skinSettings(appdock)
     local cfg = type(skin[kind]) == "table" and skin[kind] or {}
     local cyber = Skin.isCyberActive(appdock)
+    local playful = not cyber and Skin.isCinnamonActive(appdock)
     local mode = cfg.mode or "theme"
     local shape = SHAPE_IDS[cfg.shape] and cfg.shape or "rounded"
     local image = nil
     if mode == "image" and Wallpaper.isValidPath(cfg.image) and readable(cfg.image) then
         image = cfg.image
         -- A picture without an explicit shape keeps the theme's silhouette.
-        if cfg.shape == nil or (cfg.shape == "rounded" and cyber) then shape = cyber and CYBER_SHAPE[kind] or "rounded" end
+        if cfg.shape == nil or (cfg.shape == "rounded" and (cyber or playful)) then
+            shape = cyber and CYBER_SHAPE[kind] or (playful and CINNAMON_SHAPE[kind]) or "rounded"
+        end
     elseif mode == "shape" then
         -- keep `shape`
     else
-        if not cyber then return nil end
-        shape = CYBER_SHAPE[kind] or "chamfer"
+        if cyber then
+            shape = CYBER_SHAPE[kind] or "chamfer"
+        elseif playful then
+            shape = CINNAMON_SHAPE[kind] or "bubble"
+        else
+            return nil
+        end
     end
-    if not image and shape == "rounded" and not cyber then return nil end
+    if not image and shape == "rounded" and not cyber and not playful then return nil end
     local dim = tonumber(cfg.dim)
     if dim == nil then dim = image and (kind == "app" and 25 or 35) or 0 end
-    return { kind = kind, mode = mode, shape = shape, image = image, dim = dim, cyber = cyber }
+    return { kind = kind, mode = mode, shape = shape, image = image, dim = dim, cyber = cyber, playful = playful }
 end
 
 ----------------------------------------------------------------------------
@@ -183,7 +203,7 @@ local function makeSpans(shape, w, h, cut)
             if d * 2 >= w then return nil end
             return d, w - 1 - d
         end
-    elseif shape == "rounded" then
+    elseif shape == "rounded" or shape == "bubble" then
         local radius = math.max(0, math.min(cut, math.floor(math.min(w, h) / 2)))
         return function(row)
             local edge = math.min(row, h - 1 - row)
@@ -206,6 +226,7 @@ Skin._makeSpans = makeSpans
 local function cutFor(shape, w, h)
     local base = math.min(w, h)
     if shape == "rounded" then return math.floor(base * .30) end
+    if shape == "bubble" then return math.floor(base * .40) end
     if shape == "hex" then return math.floor(base * .26) end
     return clamp(math.floor(base * .22), 4, scale(28))
 end
@@ -254,7 +275,7 @@ local function strokeShape(bb, x, y, w, h, spans, inner, border, color)
 end
 
 local function innerCut(shape, cut, border)
-    if shape == "rounded" then return math.max(0, cut - border) end
+    if shape == "rounded" or shape == "bubble" then return math.max(0, cut - border) end
     return math.max(0, cut - math.floor(border * .586))
 end
 
@@ -435,6 +456,20 @@ local function decorateCyber(bb, x, y, w, h, shape, cut, border, accent, accent_
     end
 end
 
+-- Candy gloss of the Cinnamon plates: a short light bar and a dot in the upper
+-- left corner. Two paintRect calls, drawn from the face color, so it costs
+-- nothing and never needs alpha blending.
+local function decorateGloss(bb, x, y, w, h, cut, border, face_hex)
+    local light = toColor(Theme.mixHex("#FFFFFF", face_hex or "#F4EAD5", .62), nil)
+    if not light then return end
+    local thick = math.max(2, scale(3))
+    local gx = x + math.max(border + 2, math.floor(cut * .66))
+    local gy = y + math.max(border + 3, math.floor(h * .09))
+    local length = math.max(thick * 2, math.floor(w * .17))
+    bar(bb, gx, gy, length, thick, light)
+    bar(bb, gx + length + thick, gy, thick, thick, light)
+end
+
 ----------------------------------------------------------------------------
 -- Plate widget: fill / image / outline / decoration around one child
 ----------------------------------------------------------------------------
@@ -474,7 +509,14 @@ function SkinPlate:paintTo(bb, x, y)
     if black then border_color = Blitbuffer.COLOR_BLACK
     elseif self.selected then border_color = palette.on_primary
     elseif cfg.cyber then border_color = accent
+    elseif cfg.playful then
+        -- Dark cinnamon outline instead of the neutral theme outline.
+        border_color = toColor(Theme.mixHex(hex.on_surface or "#4A2814", hex.background or "#F4EAD5", .82), palette.outline)
     else border_color = palette.outline end
+    -- Grey or dark rules clash with the warm themes: on colour they are white.
+    if not (black or self.selected or cfg.cyber or palette.high_contrast) and Screen:isColorEnabled() then
+        border_color = Blitbuffer.COLOR_WHITE
+    end
 
     if not frameless then
         fillShape(bb, x, y, w, h, spans, self.fill or palette.surface)
@@ -494,6 +536,10 @@ function SkinPlate:paintTo(bb, x, y)
     if not frameless then
         local inner = makeSpans(shape, w - 2 * border, h - 2 * border, innerCut(shape, cut, border))
         strokeShape(bb, x, y, w, h, spans, inner, border, border_color)
+    end
+    if cfg.playful and cfg.kind == "app" and not frameless and Screen:isColorEnabled()
+        and not palette.high_contrast and w >= scale(48) then
+        pcall(decorateGloss, bb, x, y, w, h, cut, border, self.fill_hex)
     end
     if cfg.cyber then
         local accent_dim = toColor(Theme.mixHex(hex.primary or "#00F0FF", hex.background or "#000000", .45), palette.secondary)
@@ -543,6 +589,7 @@ end
 function SkinShadow:paintTo(bb, x, y)
     local palette, hex = roles(self.appdock)
     local color = palette.surface_variant
+    if palette.shadow then color = palette.shadow end
     if self.cfg.cyber and hex.primary then
         color = toColor(Theme.mixHex(hex.primary, hex.background or "#000000", .38), color)
     end

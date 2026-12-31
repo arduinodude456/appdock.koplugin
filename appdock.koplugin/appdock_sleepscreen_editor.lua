@@ -230,6 +230,10 @@ function SleepEditor:_deleteCustomWidget(widget)
 end
 
 function SleepEditor:_refreshWeather(widget)
+    local Async = require("appdock_async")
+    if not Async.active() then
+        return Async.spawn(function() return self:_refreshWeather(widget) end)
+    end
     local ok, Weather = pcall(require, "appdock_sleepscreen_weather")
     if not ok or not Weather or not Weather.fetch then notify(_("Weather support is unavailable.")); return end
     local result, err = Weather.fetch(widget.latitude, widget.longitude)

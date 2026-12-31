@@ -29,10 +29,21 @@ local Layout = require("appdock_layout")
 local Theme = require("appdock_theme")
 local features_ok, Features = pcall(require, "appdock_features")
 if not features_ok then Features = nil end
+local honeycomb_ok, HoneycombMode = pcall(require, "appdock_honeycomb")
+if not honeycomb_ok then HoneycombMode = nil end
+local cards3d_ok, CardsMode = pcall(require, "appdock_cards3d")
+if not cards3d_ok then CardsMode = nil end
+local readstats_ok, ReadStats = pcall(require, "appdock_readstats")
+if not readstats_ok then ReadStats = nil end
 local pet_ok, PetModule = pcall(require, "appdock_pet")
 if not pet_ok then PetModule = nil end
 local Wallpaper = require("appdock_wallpaper")
+local ok_slide, PageSlide = pcall(require, "appdock_pageslide")
+if not ok_slide then PageSlide = nil end
 local Gradient = require("appdock_gradient")
+local Tabs = require("appdock_tabbar")
+local petscene_ok, PetScene = pcall(require, "appdock_petscene")
+if not petscene_ok then PetScene = nil end
 local Skin = require("appdock_skin")
 local Rotation = require("appdock_rotation")
 local OverlapGroup = require("ui/widget/overlapgroup")
@@ -156,6 +167,7 @@ local HAIR = Blitbuffer.COLOR_GRAY_B or Blitbuffer.COLOR_LIGHT_GRAY
 local CARD = Blitbuffer.COLOR_WHITE      -- face of cards, bars, icon plates
 local INK = Blitbuffer.COLOR_DARK_GRAY   -- outlines
 local SHADOW = Blitbuffer.COLOR_GRAY     -- hard drop shadows
+local LINE = INK                         -- borders; white on colour panels
 
 local function rgbOf(c)
     if c == nil then return nil end
@@ -237,8 +249,14 @@ local function applyTheme(appdock)
     PAPER = palette.surface or PAPER
     CARD = palette.surface or CARD
     INK = palette.outline or INK
-    SHADOW = palette.surface_variant or SHADOW
+    -- A theme may bring its own (warm) hard-shadow color, e.g. Cinnamon.
+    SHADOW = palette.shadow or palette.surface_variant or SHADOW
     HAIR = palette.outline or HAIR
+    LINE = INK
+    -- Grey rules clash with the warm themes: on colour they are white.
+    if require("appdock_color").isColor() then
+        LINE, HAIR = Blitbuffer.COLOR_WHITE, Blitbuffer.COLOR_WHITE
+    end
     local role_gradients = palette.role_gradients or {}
     PALETTE.gradient_primary = role_gradients.button or role_gradients.primary
     PALETTE.gradient_surface_variant = role_gradients.surface_variant
@@ -246,6 +264,15 @@ local function applyTheme(appdock)
     APP_TONES[1] = { background = PALETTE.primary_container, foreground = PALETTE.on_primary_container, gradient = role_gradients.button or role_gradients.primary }
     APP_TONES[2] = { background = PALETTE.secondary_container, foreground = PALETTE.on_secondary_container, gradient = role_gradients.secondary }
     APP_TONES[3] = { background = PALETTE.tertiary_container, foreground = PALETTE.on_tertiary_container, gradient = role_gradients.tertiary }
+    for index = #APP_TONES, 4, -1 do APP_TONES[index] = nil end
+    -- Playful themes (Cinnamon) hand out a whole set of pastel tones, so the
+    -- app plates of a page come out colorful instead of three-toned.
+    if type(palette.tones) == "table" and #palette.tones > 0 then
+        for index, tone in ipairs(palette.tones) do
+            APP_TONES[index] = { background = tone.background, foreground = tone.foreground }
+        end
+        for index = #APP_TONES, #palette.tones + 1, -1 do APP_TONES[index] = nil end
+    end
 end
 
 local function emptySizedWidget(width, height)
@@ -356,7 +383,7 @@ local function cardBorder(appdock)
     if beta and beta.black_borders then
         return scale(1), Blitbuffer.COLOR_BLACK
     end
-    return math.max(2, scale(2)), inkColor()
+    return math.max(2, scale(2)), LINE
 end
 
 local function blackBorders(appdock)
@@ -574,6 +601,24 @@ function InfoCard:init()
             },
         },
     }
+end
+
+--- Frame of the info cards, reused by the reading cards (appdock_readstats.lua).
+local function infoPlate(appdock, background)
+    return function(content, width, height)
+        local skinned = Skin.plate(appdock, "info", {
+            width = width, height = height, fill = background or PALETTE.surface, content = content,
+        })
+        if skinned then return skinned end
+        return FrameContainer:new{
+            width = width, height = height, padding = 0,
+            bordersize = (cardBorder(appdock)),
+            color = select(2, cardBorder(appdock)),
+            radius = math.floor(height * 0.34),
+            background = background or PALETTE.surface,
+            content,
+        }
+    end
 end
 
 function StoreWidgetCard:init()
@@ -900,6 +945,7 @@ function AppTile:init()
         kind = logo_kind,
         size = icon_size,
         ink = self.foreground or PALETTE.on_primary_container,
+        app_logo = true,
     } end
     if not icon then icon = TextWidget:new{
         text = self.symbol or iconFor(self.app),
@@ -918,7 +964,7 @@ function AppTile:init()
         height = self.tile_size,
         padding = 0,
         bordersize = has_black_border and scale(1) or (selected_for_edit and scale(3) or (crisp and math.max(2, scale(2)) or (frame_style.bordersize or 0))),
-        color = has_black_border and Blitbuffer.COLOR_BLACK or (selected_for_edit and PALETTE.on_primary_container or (crisp and inkColor() or frame_style.color)),
+        color = has_black_border and Blitbuffer.COLOR_BLACK or (selected_for_edit and PALETTE.on_primary_container or (crisp and LINE or frame_style.color)),
         radius = tile_radius,
         background = self.background or PALETTE.primary_container,
         CenterContainer:new{
@@ -950,7 +996,7 @@ function AppTile:init()
                 (function()
                     local face = FrameContainer:new{
                         width = size, height = size, padding = 0,
-                        bordersize = outline, color = inkColor(),
+                        bordersize = outline, color = LINE,
                         radius = tile_radius, background = CARD,
                         emptySizedWidget(size, size),
                     }
@@ -984,8 +1030,11 @@ function AppTile:init()
     end)
     -- Card skin (9.7.0): a drawn shape or a picture replaces the classic plate.
     if self.tile_size >= scale(40) then
+        -- Cinnamon paints every plate in its own pastel tone; other themes keep the paper face.
+        local plate_fill = CARD
+        if self.background and not selected_for_edit and Skin.isCinnamonActive(self.appdock) then plate_fill = self.background end
         local skinned, skin_cfg = Skin.plate(self.appdock, "app", {
-            width = self.tile_size, height = self.tile_size, fill = CARD,
+            width = self.tile_size, height = self.tile_size, fill = plate_fill,
             selected = selected_for_edit and true or false,
             prefer_circle = requested_shape == "circle",
             content = CenterContainer:new{ dimen = Geom:new{ w = self.tile_size, h = self.tile_size }, icon },
@@ -1154,7 +1203,7 @@ function PageDots:paintTo(bb, x, y)
             self._centers[index] = cursor + math.floor(active_w / 2)
             cursor = cursor + active_w + gap
         else
-            paintBadgeCircle(bb, cursor + radius, center_y, radius, PALETTE.outline)
+            paintBadgeCircle(bb, cursor + radius, center_y, radius, LINE)
             self._centers[index] = cursor + radius
             cursor = cursor + diameter + gap
         end
@@ -1253,6 +1302,7 @@ function AppTile:onPanReleaseMoveAppTile(_, gesture_event)
 end
 
 function AppDockHomeScreen:init()
+    pcall(function() require("appdock_lowpower").bind(self.appdock) end)
     applyTheme(self.appdock)
     self.dimen = Screen:getSize()
     self.page = self.page or 1
@@ -1264,8 +1314,19 @@ function AppDockHomeScreen:init()
             SwipeHomePage = {
                 GestureRange:new{ ges = "swipe", range = function() return self:_appGridSwipeRange() end },
             },
+            -- The page follows the finger (appdock_pageslide). The whole screen counts here: the
+            -- start position is checked inside, and a finger that leaves the band still ends the drag.
+            PanHomePage = {
+                GestureRange:new{ ges = "pan", range = function() return Geom:new{ x = 0, y = scale(90), w = self.dimen.w, h = self.dimen.h - scale(90) } end },
+            },
+            PanReleaseHomePage = {
+                GestureRange:new{ ges = "pan_release", range = function() return Geom:new{ x = 0, y = 0, w = self.dimen.w, h = self.dimen.h } end },
+            },
             RevealRecentApps = {
                 GestureRange:new{ ges = "swipe", direction = "north", range = function() return bottomSwipeRange(self.dimen) end },
+            },
+            PullDownQuickSettings = {
+                GestureRange:new{ ges = "pan", range = function() return Geom:new{ x = 0, y = 0, w = self.dimen.w, h = scale(90) } end },
             },
         }
     end
@@ -1323,6 +1384,12 @@ function AppDockHomeScreen:_pageKey(direction)
     -- A fresh key-down starts a new press/hold gesture. The repeat handler
     -- below turns a real hardware hold into the power/screensaver action.
     self._page_hold_shown[direction] = false
+    -- 3D cards: the page keys flip through the cards (back = previous card).
+    -- A long press still opens the power menu / screensaver (_pageKeyRepeat).
+    if self._cards3d then
+        self._cards3d:flip(direction == "up" and -1 or 1)
+        return true
+    end
     local delta = direction == "up" and 10 or -10
     local state = DeviceControls.setBrightness(delta)
     if state then self:_showBrightnessIndicator(state) end
@@ -1346,6 +1413,14 @@ function AppDockHomeScreen:_pageKeyRepeat(direction)
 end
 function AppDockHomeScreen:onKeyRepeat(key)
     local page_up, page_down = DeviceControls.pageKeyGroups()
+    -- 3D cards: one key press = one card. Key repeats are swallowed (no hold
+    -- action, no auto-flip), so a late or missing key release cannot make the
+    -- cards run on.
+    if self._cards3d then
+        local is_page = (page_up and key and key.match and key:match({ page_up }))
+            or (page_down and key and key.match and key:match({ page_down }))
+        if is_page then return true end
+    end
     if page_up and key and key.match and key:match({ page_up }) then return self:_pageKeyRepeat("up") end
     if page_down and key and key.match and key:match({ page_down }) then return self:_pageKeyRepeat("down") end
     return InputContainer.onKeyRepeat(self, key)
@@ -1373,8 +1448,14 @@ function AppDockHomeScreen:_scheduleStoreWidgetRefresh()
     end
     if not has_visible_widget then return end
     self._widget_tick = function()
-        self:build()
-        UIManager:setDirty(self, "ui")
+        -- Rebuilding the whole homescreen is expensive on the Kobo; skip it
+        -- while another screen or app is on top (it is rebuilt on the next
+        -- tick after the user is back).
+        local top = UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget()
+        if top == self then
+            self:build()
+            UIManager:setDirty(self, "ui")
+        end
         UIManager:scheduleIn(180, self._widget_tick)
     end
     UIManager:scheduleIn(180, self._widget_tick)
@@ -1414,6 +1495,18 @@ function AppDockHomeScreen:showAppGroup(group)
         UIManager:show(InfoMessage:new{ text = _("This app group has no available apps.") })
         return false
     end
+    -- Android-Stil: abgerundetes Fenster mit Logo, Form und Name jeder App.
+    local panel_ok, GroupPanel = pcall(require, "appdock_grouppanel")
+    if panel_ok and GroupPanel then
+        local shown = pcall(GroupPanel.show, {
+            appdock = self.appdock, home = self, group = group, members = members,
+            AppTile = AppTile, scale = scale, card = function() return CARD end,
+            ink = inkColor, palette = function() return PALETTE end,
+            on_manage = function() self.appdock:showManager(self, group) end,
+        })
+        if shown then return true end
+    end
+    -- Fallback: einfache Liste.
     local dialog
     local buttons = {}
     for _, app in ipairs(members) do
@@ -1503,7 +1596,7 @@ function AppDockHomeScreen:_pageCount()
 end
 
 function AppDockHomeScreen:_showPage(page)
-    local shelf = Features and Features.isShelfEnabled(self.appdock)
+    local shelf = Features and (Features.isShelfEnabled(self.appdock) or Tabs.enabled(self.appdock))
     page = tonumber(page) or self.page
     -- Page 0 is the shelf (Features > Shelf), placed before the app pages.
     if shelf and page < 1 then
@@ -1516,6 +1609,16 @@ function AppDockHomeScreen:_showPage(page)
     local page_count = self:_pageCount()
     page = math.max(1, math.min(page_count, page))
     if page == self.page and not self.shelf_view then return false end
+    if PageSlide and not self._slide_internal and not self.shelf_view then
+        -- Slide the apps and widgets; falls back to the instant switch below when not ready.
+        local started = PageSlide.start(self, page, function()
+            self._slide_internal = true
+            pcall(self._showPage, self, page)
+            self._slide_internal = false
+        end)
+        if started then return true end
+    end
+    if self._slide_internal then self._slide_keep = true end
     self.shelf_view = false
     self.page = page
     self:build()
@@ -1524,6 +1627,9 @@ function AppDockHomeScreen:_showPage(page)
 end
 
 function AppDockHomeScreen:beginLayoutEdit(selected_app_id)
+    -- Honeycomb and 3D cards have no grid to rearrange; hold opens the app manager there.
+    if HoneycombMode and HoneycombMode.isEnabled(self.appdock) then return false end
+    if CardsMode and CardsMode.isEnabled(self.appdock) then return false end
     self.edit_mode = true
     self.selected_app_id = selected_app_id
     self.drag_app_id, self.drag_pos = nil, nil
@@ -1586,16 +1692,38 @@ function AppDockHomeScreen:moveStoreWidgetToPoint(widget_id, x, y)
     return moved
 end
 
+function AppDockHomeScreen:onPanHomePage(_, ges)
+    if not PageSlide then return false end
+    local ok, handled = pcall(PageSlide.onPan, self, ges)
+    return ok and handled == true
+end
+
+function AppDockHomeScreen:onPanReleaseHomePage(_, ges)
+    if not PageSlide then return false end
+    local ok, handled = pcall(PageSlide.onPanRelease, self, ges)
+    return ok and handled == true
+end
+
 function AppDockHomeScreen:onSwipeHomePage(_, gesture_event)
+    if PageSlide and gesture_event and PageSlide.onSwipe(self, gesture_event) then return true end
+    if PageSlide and PageSlide.busy(self) then return true end
     if self.appdock:isSimpleModeEnabled("homescreen") or not gesture_event then return false end
     if gesture_event.direction == "west" then
         return self:_showPage(self.shelf_view and 1 or self.page + 1)
     elseif gesture_event.direction == "east" then
         if self.shelf_view then return false end
-        if self.page == 1 and Features and Features.isShelfEnabled(self.appdock) then return self:_showPage(0) end
+        if self.page == 1 and Features and (Features.isShelfEnabled(self.appdock) or Tabs.enabled(self.appdock)) then return self:_showPage(0) end
         return self:_showPage(self.page - 1)
     end
     return false
+end
+
+-- Pulling down from the top edge opens the dropdown; it then follows the finger.
+function AppDockHomeScreen:onPullDownQuickSettings(_, ges)
+    if not ges or not ges.pos or (ges.direction and ges.direction ~= "south") then return false end
+    local QuickSettings = require("appdock_quicksettings")
+    QuickSettings:show{ appdock = self.appdock, home = self, drag_start_y = ges.pos.y }
+    return true
 end
 
 function AppDockHomeScreen:onRevealRecentApps()
@@ -1799,7 +1927,7 @@ function AppDockHomeScreen:_addGlanceStyled(dashboard, width, margin, y)
         table.insert(dashboard, FrameContainer:new{
             width = fill_w, height = track_h, padding = 0, bordersize = 0,
             radius = math.floor(track_h / 2),
-            background = inkColor(),
+            background = color_panel and PALETTE.duckduckgo or inkColor(),
             emptySizedWidget(fill_w, track_h),
             overlap_offset = { margin, track_y },
         })
@@ -1807,7 +1935,7 @@ function AppDockHomeScreen:_addGlanceStyled(dashboard, width, margin, y)
         local knob_x = math.max(margin, math.min(margin + track_w - knob, margin + fill_w - math.floor(knob / 2)))
         table.insert(dashboard, FrameContainer:new{
             width = knob, height = knob, padding = 0,
-            bordersize = math.max(2, scale(2)), color = inkColor(),
+            bordersize = math.max(2, scale(2)), color = LINE,
             radius = math.floor(knob / 2),
             background = color_panel and PALETTE.duckduckgo or CARD,
             emptySizedWidget(knob, knob),
@@ -2010,16 +2138,47 @@ end
 
 function AppDockHomeScreen:build()
     local width, height = self.dimen.w, self.dimen.h
+    self._slide_range = nil   -- set again by the normal layout below (page slide)
     if self.appdock:isSimpleModeEnabled("homescreen") then
         self:_buildSimpleMode(width, height)
         return
     end
+    if self._honeycomb then
+        self._honeycomb:stop()
+        self._honeycomb = nil
+    end
+    if self._cards3d then
+        self._cards3d:stop()
+        self._cards3d = nil
+    end
+    if CardsMode and CardsMode.isEnabled(self.appdock) then
+        self.shelf_view = false
+        if Tabs.enabled(self.appdock) then
+            self:_buildCards3D(width, height - Tabs.height())
+            self:_appendTabs(self[1], "home")
+        else
+            self:_buildCards3D(width, height)
+        end
+        return
+    end
+    if HoneycombMode and HoneycombMode.isEnabled(self.appdock) then
+        self.shelf_view = false
+        if Tabs.enabled(self.appdock) then
+            self:_buildHoneycomb(width, height - Tabs.height())
+            self:_appendTabs(self[1], "home")
+        else
+            self:_buildHoneycomb(width, height)
+        end
+        return
+    end
+    local tabbed = Tabs.enabled(self.appdock)
     local shelf_on = Features and Features.isShelfEnabled(self.appdock) or false
-    if self.shelf_view and shelf_on then
+    if self.shelf_view and Features and (shelf_on or tabbed) then
         self:_buildShelfPage(width, height)
         return
     end
     self.shelf_view = false
+    if tabbed then shelf_on = false end -- the bar replaces the shelf dot and glow
     local expressive = type(self.appdock.isExpressiveUiEnabled) == "function" and self.appdock:isExpressiveUiEnabled()
     local margin = scale(22)
     local top_line_height = scale(30)
@@ -2100,7 +2259,7 @@ function AppDockHomeScreen:build()
         addShadow(dashboard, self.appdock, inset, -card_r, card_w, card_h + card_r, card_r)
         table.insert(dashboard, FrameContainer:new{
             width = card_w, height = card_h + card_r, padding = 0,
-            bordersize = math.max(2, scale(2)), color = inkColor(),
+            bordersize = math.max(2, scale(2)), color = LINE,
             radius = card_r,
             background = (not wallpaper) and PAPER or nil,
             emptySizedWidget(card_w, card_h + card_r),
@@ -2113,6 +2272,8 @@ function AppDockHomeScreen:build()
 
     self:_addTopSystemLine(dashboard, width, margin, show_glance)
     if show_glance then self:_addGlance(dashboard, width, margin, top_line_height - scale(2)) end
+    -- Page slide: everything from here to the app grid moves with a swipe; the layers above stay.
+    local slide_first = #dashboard + 1
     local block_y = search_y
     -- The DuckDuckGo bar belongs to the first homescreen page only: swiping to
     -- the next app page keeps the grid uncluttered.
@@ -2188,7 +2349,13 @@ function AppDockHomeScreen:build()
             callback = function(home) self.appdock:showManager(home) end,
         }
     end
-    dock_apps[#dock_apps + 1] = all_apps_app
+    -- Das 9-Punkte-Symbol oeffnet "Alle Apps".
+    local drawer_app = {}
+    for key, value in pairs(all_apps_app) do drawer_app[key] = value end
+    drawer_app.actions = nil
+    drawer_app.callback = function(home) self.appdock:getDAppManager():showAllApps(home or self, home or self) end
+    dock_apps[#dock_apps + 1] = drawer_app
+    if tabbed then dock_apps = {} end
 
     local row_gap = scale(8)
     local tile_gap = scale(math.max(8, math.min(34, tonumber(layout.app_spacing) or 16)))
@@ -2199,7 +2366,8 @@ function AppDockHomeScreen:build()
     local dock_tile_size = math.max(scale(42), math.min(scale(64), math.floor(dock_slot_width)))
     local dock_height = 2 * dock_padding + dock_tile_size
     local dock_y = height - margin - dock_height
-    local info_card_height = scale(78)
+    if tabbed then dock_y = height - Tabs.height() - scale(4) end
+    local info_card_height = scale(92)
     local widget_gap = scale(10)
     local widget_columns = #visible_widgets > 1 and 2 or 1
     local widget_cell_width = math.floor((width - 2 * margin - (widget_columns - 1) * widget_gap) / widget_columns)
@@ -2243,9 +2411,18 @@ function AppDockHomeScreen:build()
         end
         return total, row_heights, row_count
     end
+    local show_scene = PetScene ~= nil and not self.edit_mode and self.page == 1
+        and PetModule ~= nil and PetModule.shownAt(self.appdock, "home")
+    local scene_compact = false
+    if show_scene then show_status_card = false end -- the bubble shows its figures
+    local function sceneSpace()
+        -- No gap when a card or widget follows: the pet stands on it.
+        local stands = show_status_card or show_reading_card or #visible_widgets > 0
+        return show_scene and PetScene.height(scene_compact) + (stands and 0 or scale(10)) or 0
+    end
     local function measuredGridY()
         local has_cards = show_status_card or show_reading_card
-        local widget_y = card_y + (has_cards and info_card_height or 0) + (has_cards and scale(10) or 0)
+        local widget_y = card_y + sceneSpace() + (has_cards and info_card_height or 0) + (has_cards and scale(10) or 0)
         local widget_space = measureWidgetRows()
         return widget_y + widget_space + scale(self.edit_mode and 24 or 12), widget_y, widget_space
     end
@@ -2256,33 +2433,60 @@ function AppDockHomeScreen:build()
         return math.floor((bottom - grid_y - 2 * row_gap - 3 * (label_gap + label_height)) / 3)
     end
     local widgets_hidden_for_fit = false
-    while not self.edit_mode and maxGridTileSize() < scale(62) do
+    while not self.edit_mode and maxGridTileSize() < scale(show_scene and 48 or 62) do
         if #visible_widgets > 0 then
             visible_widgets = {}
             widgets_hidden_for_fit = true
+        elseif show_scene and not scene_compact then
+            scene_compact = true
         elseif show_reading_card then
             show_reading_card = false
         elseif show_status_card then
             show_status_card = false
+        elseif show_scene then
+            show_scene = false
         else
             break
         end
     end
 
+    if show_scene then
+        local scene = PetScene.build{
+            appdock = self.appdock, width = width - 2 * margin, height = PetScene.height(scene_compact),
+            floor_line = not (show_status_card or show_reading_card or #visible_widgets > 0),
+        }
+        scene.overlap_offset = { margin, card_y }
+        table.insert(dashboard, scene)
+    end
+    local info_y = card_y + sceneSpace()
+
     if show_status_card then
-        local status_body = safeBatteryText() or _("All systems ready")
-        addCardShadow(dashboard, self.appdock, "info", margin, card_y, math.floor((width - 2 * margin - scale(10)) * 0.42),
+        local status_width = math.floor((width - 2 * margin - scale(10)) * 0.42)
+        addCardShadow(dashboard, self.appdock, "info", margin, info_y, status_width,
             info_card_height, math.floor(info_card_height * 0.34))
-        table.insert(dashboard, InfoCard:new{
-            appdock = self.appdock,
-            width = math.floor((width - 2 * margin - scale(10)) * 0.42),
-            height = info_card_height,
-            title = _("Device"),
-            body = status_body,
-            background = CARD,
-            foreground = PALETTE.on_surface,
-            overlap_offset = { margin, card_y },
-        })
+        local stats_card
+        if ReadStats then
+            local ok, card = pcall(ReadStats.buildStatsCard, {
+                appdock = self.appdock, home = self, width = status_width, height = info_card_height,
+                plate = infoPlate(self.appdock, CARD),
+            })
+            if ok then stats_card = card end
+        end
+        if stats_card then
+            stats_card.overlap_offset = { margin, info_y }
+            table.insert(dashboard, stats_card)
+        else
+            table.insert(dashboard, InfoCard:new{
+                appdock = self.appdock,
+                width = status_width,
+                height = info_card_height,
+                title = _("Device"),
+                body = safeBatteryText() or _("All systems ready"),
+                background = CARD,
+                foreground = PALETTE.on_surface,
+                overlap_offset = { margin, info_y },
+            })
+        end
     end
 
     if show_reading_card then
@@ -2292,18 +2496,31 @@ function AppDockHomeScreen:build()
         local reading_width = show_status_card
             and width - margin - reading_x
             or width - 2 * margin
-        addCardShadow(dashboard, self.appdock, "info", reading_x, card_y, reading_width,
+        addCardShadow(dashboard, self.appdock, "info", reading_x, info_y, reading_width,
             info_card_height, math.floor(info_card_height * 0.34))
-        table.insert(dashboard, InfoCard:new{
-            appdock = self.appdock,
-            width = reading_width,
-            height = info_card_height,
-            title = _("Continue reading"),
-            body = currentBookText(self.appdock),
-            background = CARD,
-            foreground = PALETTE.on_surface,
-            overlap_offset = { reading_x, card_y },
-        })
+        local reading_card
+        if ReadStats then
+            local ok, card = pcall(ReadStats.buildReadingCard, {
+                appdock = self.appdock, home = self, width = reading_width, height = info_card_height,
+                plate = infoPlate(self.appdock, CARD),
+            })
+            if ok then reading_card = card end
+        end
+        if reading_card then
+            reading_card.overlap_offset = { reading_x, info_y }
+            table.insert(dashboard, reading_card)
+        else
+            table.insert(dashboard, InfoCard:new{
+                appdock = self.appdock,
+                width = reading_width,
+                height = info_card_height,
+                title = _("Continue reading"),
+                body = currentBookText(self.appdock),
+                background = CARD,
+                foreground = PALETTE.on_surface,
+                overlap_offset = { reading_x, info_y },
+            })
+        end
     end
 
     local grid_y, widget_y, widget_space = measuredGridY()
@@ -2414,6 +2631,7 @@ function AppDockHomeScreen:build()
     end
 
     table.insert(dashboard, app_grid)
+    self._slide_range = { slide_first, #dashboard }
     self._app_grid = app_grid
     local dock_title = actual_recent_count > 0 and actual_recent_count == #shortcut_apps and _("Recently used") or _("Quick access")
     if #dock_apps > 0 then
@@ -2482,19 +2700,117 @@ function AppDockHomeScreen:build()
         quick_access_y = dock_y,
         hidden_widgets_for_fit = widgets_hidden_for_fit,
     }
-    if PetModule and PetModule.shownAt(self.appdock, "home") and self.page == 1 and not self.edit_mode then
-        local pet_size = scale(72)
-        local pet_widget = PetModule.widget(self.appdock, pet_size)
-        pet_widget.overlap_offset = { width - margin - pet_size, 0 }
-        table.insert(dashboard, pet_widget)
+    if tabbed and not self.edit_mode then self:_appendTabs(dashboard, "home") end
+    -- Soft glow on the left edge of the first page: the bookshelf is to the left.
+    if not tabbed and ReadStats and self.page == 1 and not self.edit_mode and ReadStats.shelfEnabled(self.appdock) then
+        local glow_height = math.floor((dock_y - card_y) * 0.6)
+        local glow_y = card_y + math.floor(((dock_y - card_y) - glow_height) / 2)
+        local ok, glow = pcall(ReadStats.buildShelfGlow, {
+            appdock = self.appdock, home = self, width = scale(22), height = glow_height,
+        })
+        if ok and glow then
+            glow.overlap_offset = { 0, glow_y }
+            table.insert(dashboard, glow)
+        end
     end
+    self:_appendBrightnessIndicator(dashboard)
+    self[1] = dashboard
+    if PageSlide and not self._slide_building then pcall(PageSlide.schedule, self) end
+end
+
+-- Icon for a honeycomb bubble: same logo sources as AppTile, but never a text
+-- fallback (the honeycomb shows no letters or names). nil = draw a plain dot.
+function AppDockHomeScreen:_honeycombIcon(app, size, ink)
+    if app.is_group then return groupPreview(app, math.floor(size / .56)) end
+    local is_plugin = type(app.id) == "string" and app.id:match("^plugin:") ~= nil
+    if is_plugin and app.custom_logo_path then
+        local widget = Wallpaper.buildPath(app.custom_logo_path, size, size, true)
+        if widget then return widget end
+    end
+    local builtin_logos = {
+        ["system:library"] = "file_manager", ["system:menu"] = "settings",
+        ["system:history"] = "analog_clock", ["system:open_apps"] = "app_store",
+        ["system:manage"] = "app_store", ["system:exit"] = "power", ["system:games"] = "minecraft",
+    }
+    local kind = app.logo or builtin_logos[app.id]
+    if kind then return DAppLogo:new{ kind = kind, size = size, ink = ink, app_logo = true } end
+    return nil
+end
+
+-- Homescreen type "Wabenform": scrolling honeycomb of colored app bubbles.
+function AppDockHomeScreen:_buildHoneycomb(width, height)
+    local margin = scale(22)
+    local top = scale(52)
+    local catalog = type(self.appdock.getAppCatalog) == "function" and self.appdock:getAppCatalog() or nil
+    local apps = self.appdock:getPinnedApps(catalog) or {}
+    local light = true
+    pcall(function()
+        local c = Theme.getPalette(self.appdock).background
+        local gray = c and c.getColor8 and c:getColor8().a
+        if gray and gray < 128 then light = false end
+    end)
+    local widget = HoneycombMode.Widget:new{
+        appdock = self.appdock, home = self, apps = apps,
+        width = width, height = height, top = top,
+        scroll = self._honeycomb_scroll or 0,
+        background = light and { 255, 255, 255 } or { 0, 0, 0 },
+        icon_builder = function(app, size, ink) return self:_honeycombIcon(app, size, ink) end,
+        overlap_offset = { 0, 0 },
+    }
+    self._honeycomb = widget
+    local dashboard = OverlapGroup:new{
+        dimen = Geom:new{ w = width, h = height },
+        allow_mirroring = false,
+        widget,
+    }
+    self:_addTopSystemLine(dashboard, width, margin)
+    -- No page grid here: the honeycomb scrolls itself.
+    self.normal_layout = { page_count = 1, grid_y = 0, grid_height = 0, honeycomb = true }
+    self._app_page_count = 1
     self:_appendBrightnessIndicator(dashboard)
     self[1] = dashboard
 end
 
+-- Homescreen type "3D-Karten": apps as floating cards in a 3D room, flipped
+-- with the arrow buttons, the page keys or a swipe.
+function AppDockHomeScreen:_buildCards3D(width, height)
+    local margin = scale(22)
+    local top = scale(52)
+    local catalog = type(self.appdock.getAppCatalog) == "function" and self.appdock:getAppCatalog() or nil
+    local apps = self.appdock:getPinnedApps(catalog) or {}
+    local widget = CardsMode.Widget:new{
+        appdock = self.appdock, home = self, apps = apps,
+        width = width, height = height, top = top,
+        pos = self._cards_pos or 1,
+        float_mode = CardsMode.floatMode(self.appdock),
+        colors = CardsMode.themeColors(self.appdock),
+        icon_builder = function(app, size, ink) return self:_honeycombIcon(app, size, ink) end,
+        overlap_offset = { 0, 0 },
+    }
+    self._cards3d = widget
+    local dashboard = OverlapGroup:new{
+        dimen = Geom:new{ w = width, h = height },
+        allow_mirroring = false,
+        widget,
+    }
+    self:_addTopSystemLine(dashboard, width, margin)
+    -- No page grid: the cards flip themselves.
+    self.normal_layout = { page_count = 1, grid_y = 0, grid_height = 0, cards3d = true }
+    self._app_page_count = 1
+    self:_appendBrightnessIndicator(dashboard)
+    self[1] = dashboard
+end
+
+function AppDockHomeScreen:_appendTabs(dashboard, active)
+    local bar = Tabs.widget(self.appdock, active, self.dimen.w)
+    bar.overlap_offset = { 0, self.dimen.h - Tabs.height() }
+    table.insert(dashboard, bar)
+end
+
 -- Features > Shelf: a bookcase page in front of the app pages.
 function AppDockHomeScreen:_buildShelfPage(width, height)
-    local dots_height = scale(30)
+    local tabbed = Tabs.enabled(self.appdock)
+    local dots_height = tabbed and Tabs.height() or scale(30)
     local shelf_height = height - dots_height
     local app_pages = self._app_page_count or 1
     local dashboard = OverlapGroup:new{
@@ -2509,20 +2825,18 @@ function AppDockHomeScreen:_buildShelfPage(width, height)
     local shelf = Features.buildShelf(self, width, shelf_height)
     shelf.overlap_offset = { 0, 0 }
     table.insert(dashboard, shelf)
-    if PetModule and PetModule.shownAt(self.appdock, "home") then
-        local pet_size = scale(120)
-        local floor_y = shelf_height - scale(60)
-        local pet_widget = PetModule.widget(self.appdock, pet_size)
-        pet_widget.overlap_offset = { width - scale(30) - pet_size, floor_y + scale(10) - pet_size }
-        table.insert(dashboard, pet_widget)
+    self._shelf_widget = shelf
+    if tabbed then
+        self:_appendTabs(dashboard, "library")
+    else
+        table.insert(dashboard, PageDots:new{
+            home = self, count = app_pages + 1, page = 1, offset = 1, width = width,
+            overlap_offset = { 0, height - dots_height + scale(2) },
+        })
     end
-    table.insert(dashboard, PageDots:new{
-        home = self, count = app_pages + 1, page = 1, offset = 1, width = width,
-        overlap_offset = { 0, height - dots_height + scale(2) },
-    })
     -- Swipes anywhere on the shelf page go back to the apps.
     self.normal_layout = {
-        page_count = app_pages, grid_y = 0, grid_height = height, shelf = true,
+        page_count = app_pages, grid_y = 0, grid_height = shelf_height, shelf = true,
     }
     self:_appendBrightnessIndicator(dashboard)
     self[1] = dashboard
@@ -2535,6 +2849,9 @@ function AppDockHomeScreen:onClose()
 end
 
 function AppDockHomeScreen:onCloseWidget()
+    if PageSlide then pcall(PageSlide.release, self) end
+    if self._honeycomb then self._honeycomb:stop(); self._honeycomb = nil end
+    if self._cards3d then self._cards3d:stop(); self._cards3d = nil end
     if self._widget_tick then UIManager:unschedule(self._widget_tick); self._widget_tick = nil end
     if self.appdock and self.appdock._home_screen == self then self.appdock._home_screen = nil end
 end

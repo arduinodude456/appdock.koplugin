@@ -2,12 +2,19 @@
 return function(DockAI)
     local trim = function(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
     local originalNew = DockAI.new
+    -- Local (base) implementations, used by the direct Pollinations mode.
+    local base = {
+        usage = DockAI.usage, recordUse = DockAI.recordUse, resetUsage = DockAI.resetUsage,
+    }
+    -- Direct mode talks to Pollinations from the device: no TBS account, no
+    -- Supabase proxy, no server-side quota. "server" keeps the old proxy path.
+    DockAI.DIRECT_ENDPOINT = "https://text.pollinations.ai/openai"
     DockAI.PROXY_ENDPOINT = "https://qndwbriqomqqaqhkasbh.supabase.co/functions/v1/dockai"
 
     function DockAI:new(appdock, opts)
         local object = originalNew(self, appdock, opts)
         -- Remove secrets/counters created by earlier local-only releases.
-        object:_set("keys", nil); object:_set("key_index", nil); object:_set("usage", nil); object:flush()
+        object:_set("keys", nil); object:_set("key_index", nil); object:flush()
         object.server_usage, object.server_usage_error, object.admin_until = nil, nil, nil
         return object
     end
@@ -51,6 +58,11 @@ return function(DockAI)
         if response and code == 200 and type(response.usage) == "table" then
             self.server_usage, self.server_usage_error = response.usage, nil
             self.usage_checked_at = now + 60
+            pcall(function()
+                local u = response.usage
+                require("appdock_prof").log(string.format("dockai usage day %s/%s week %s/%s blocked=%s (%s)",
+                    tostring(u.day_used), tostring(u.day_limit), tostring(u.week_used), tostring(u.week_limit), tostring(u.blocked), type(u.blocked)))
+            end)
             return self.server_usage
         end
         self.server_usage_error = err or (response and response.error and response.error.code) or "network"
@@ -65,7 +77,10 @@ return function(DockAI)
             week_used = tonumber(v.week_used) or 0, week_limit = tonumber(v.week_limit) or DockAI.DEFAULT_WEEKLY_LIMIT,
             day_resets_at = tonumber(v.day_resets_at) or self.now() + 86400,
             week_resets_at = tonumber(v.week_resets_at) or self.now() + 7 * 86400,
-            blocked = v.blocked,
+            -- Only the real flags count. A JSON null decodes to a truthy sentinel,
+            -- which used to make DockAI look "blocked" (input replaced by the
+            -- usage dialog) even with messages left.
+            blocked = (v.blocked == "day" or v.blocked == "week" or v.blocked == true) and v.blocked or nil,
         }
         info.day_left = math.max(0, info.day_limit - info.day_used)
         info.week_left = math.max(0, info.week_limit - info.week_used)
@@ -136,7 +151,7 @@ return function(DockAI)
             { { text = self:tr("API-Key hinzufügen", "Add API key"), callback = function()
                 U:close(dialog)
                 self:_promptText(self:tr("Admin-Passwort", "Admin password"), self:tr("Passwort", "Password"), "", { secure = true }, function(password)
-                    self:_promptText(self:tr("Groq API-Key", "Groq API key"), "gsk_…", "", { secure = true }, function(key)
+                    self:_promptText(self:tr("Pollinations API-Key (optional)", "Pollinations API key (optional)"), "sk_…", "", { secure = true }, function(key)
                         local ok, reason = self:addKey(key, password)
                         self:_toast(ok and self:tr("Key sicher auf dem Server gespeichert.", "API key saved securely on the server.")
                             or (reason == "duplicate" and self:tr("Diesen Key gibt es bereits.", "This key already exists.")
@@ -154,13 +169,36 @@ return function(DockAI)
     end
 
     function DockAI:showModelPicker(after)
+        -- Opened from Settings: show the models as a settings page, not a dialog.
+        local manager = self.appdock and self.appdock.dapp_manager
+        if manager and manager._settings_instance and manager.openSettingsPage then
+            local opened = manager:openSettingsPage(manager._settings_instance, manager._settings_context, {
+                title = self:tr("Modell wählen", "Choose a model"),
+                rows = function()
+                    local current = self:getModel()
+                    local rows = {}
+                    for _i, id in ipairs(DockAI.FALLBACK_MODELS) do
+                        rows[#rows + 1] = { title = id, indicator = "radio", checked = id == current, show_state = false,
+                            callback = function()
+                                self:setModel(id)
+                                if after then after() end
+                                if manager._settings_context and manager._settings_context.requestRebuild then
+                                    manager._settings_context.requestRebuild("ui")
+                                end
+                            end }
+                    end
+                    return rows
+                end,
+            })
+            if opened then return end
+        end
         local U = require("ui/uimanager")
         local ButtonDialog = require("ui/widget/buttondialog")
         local dialog
         local buttons = {}
         local current = self:getModel()
         for _, id in ipairs(DockAI.FALLBACK_MODELS) do
-            buttons[#buttons + 1] = { { text = (id == current and "✓ " or "") .. id, callback = function()
+            buttons[#buttons + 1] = { { radio = true, checked = (id == current) and true or false, text = id, callback = function()
                 self:setModel(id); U:close(dialog); if after then after() end
             end } }
         end
@@ -178,9 +216,67 @@ return function(DockAI)
         return self:tr("DockAI konnte die Anfrage nicht bearbeiten.", "DockAI could not process the request.")
     end
 
+    function DockAI:isDirect() return self:_get("source", "direct") ~= "server" end
+
+    function DockAI:setSource(source)
+        self:_set("source", source == "server" and "server" or "direct")
+        self:flush()
+        self.usage_checked_at, self.server_usage, self.server_usage_error = nil, nil, nil
+    end
+
+    local function stripThinking(text)
+        text = tostring(text or ""):gsub("<think>.-</think>%s*", "")
+        return trim(text)
+    end
+
+    -- Returns text, or nil + error code (network, all_keys_failed, bad_response).
+    function DockAI:_directComplete(history)
+        local messages = { { role = "system", content = self:systemPrompt() } }
+        for _i, entry in ipairs(self:contextMessages(history)) do messages[#messages + 1] = entry end
+        if #messages <= 1 then return nil, "bad_response" end
+        -- Only model + messages: some Pollinations models reject temperature/max_tokens.
+        local ok, payload = pcall(self.json.encode, { model = self:getModel(), messages = messages })
+        if not ok or type(payload) ~= "string" then return nil, "bad_response" end
+        local last_code, last_detail
+        for _attempt = 1, 2 do
+            local code, body = self.transport(DockAI.DIRECT_ENDPOINT, {
+                ["Content-Type"] = "application/json", ["Accept"] = "application/json",
+                ["Content-Length"] = tostring(#payload), ["User-Agent"] = "AppDock-DockAI/1.0",
+            }, payload)
+            if code == 200 then
+                local decoded, data = pcall(self.json.decode, body or "")
+                local choice = decoded and type(data) == "table" and type(data.choices) == "table" and data.choices[1]
+                local text = type(choice) == "table" and type(choice.message) == "table" and choice.message.content
+                text = type(text) == "string" and stripThinking(text) or nil
+                if text and text ~= "" then return text end
+                return nil, "bad_response"
+            elseif code == nil then
+                return nil, "network", tostring(body)
+            elseif code == 429 or code == 401 or code == 402 or code == 403 then
+                return nil, "all_keys_failed", tostring(code)
+            elseif code >= 500 then
+                last_code, last_detail = "all_keys_failed", tostring(code)
+            else
+                return nil, "bad_response", tostring(code) .. " " .. tostring(body):sub(1, 160)
+            end
+        end
+        return nil, last_code or "bad_response", last_detail
+    end
+
     local oldBuildPane = DockAI.buildPane
+    -- Usage is refreshed in the background (subprocess) and the pane is rebuilt
+    -- when the answer arrives, so opening DockAI never waits on the network.
     function DockAI:buildPane(instance, context)
-        self:refreshUsage()
+        if self:isDirect() then return oldBuildPane(self, instance, context) end
+        local now = self.now()
+        if not (self.usage_checked_at and now < self.usage_checked_at) and not self._usage_inflight then
+            self._usage_inflight = true
+            require("appdock_async").spawn(function()
+                pcall(self.refreshUsage, self, true)
+                self._usage_inflight = false
+                if context and type(context.requestRebuild) == "function" then pcall(context.requestRebuild, "ui") end
+            end)
+        end
         return oldBuildPane(self, instance, context)
     end
     local oldSettingsRows = DockAI.settingsRows
@@ -192,7 +288,62 @@ return function(DockAI)
             admin.title = self:tr("Admin: API-Key hinzufügen", "Admin: add API key")
             admin.subtitle = self:tr("Passwort erforderlich · keine Einsicht/Entfernung", "Password required · cannot view/remove")
         end
+        local direct = self:isDirect()
+        local function refresh() if context and context.requestRebuild then context.requestRebuild("ui") end end
+        local source_row = {
+            title = self:tr("Verbindung", "Connection"),
+            subtitle = direct and self:tr("Direkt über Pollinations · kein Server, kein Konto, kein Limit", "Direct via Pollinations · no server, no account, no limit")
+                or self:tr("Über den AppDock-Server (TBS-Konto, Limits)", "Via the AppDock server (TBS account, limits)"),
+            section = self:tr("Verbindung", "Connection"),
+            show_state = false,
+            callback = function() self:setSource(direct and "server" or "direct"); refresh() end,
+        }
+        if direct then
+            -- Server quotas and admin keys do not apply: keep connection, model, memories.
+            local out = { source_row }
+            for _i, row in ipairs(rows or {}) do
+                local title = tostring(row.title or "")
+                if title == self:tr("Modell", "Model") or title == self:tr("Erinnerungen", "Memories") then out[#out + 1] = row end
+            end
+            return out
+        end
+        table.insert(rows, 1, source_row)
         return rows
+    end
+
+    -- Mode switch: direct Pollinations (default) or the old server path.
+    local function dual(name, direct_fn)
+        local server_fn = DockAI[name]
+        DockAI[name] = function(self, ...)
+            if self:isDirect() then return direct_fn(self, ...) end
+            return server_fn(self, ...)
+        end
+    end
+    dual("complete", function(self, history) return self:_directComplete(history) end)
+    dual("getLimits", function() return DockAI.MAX_LIMIT, DockAI.MAX_LIMIT end)
+    dual("usage", function(self)
+        local info = base.usage(self)
+        info.blocked = nil
+        return info
+    end)
+    dual("recordUse", function(self) return base.recordUse(self) end)
+    dual("resetUsage", function(self) return base.resetUsage(self) end)
+    dual("refreshUsage", function(self) return self:usage() end)
+    dual("limitText", function(self, info)
+        info = info or self:usage()
+        return string.format(self:tr("Pollinations direkt · heute %d Nachrichten", "Pollinations direct · %d messages today"), info.day_used)
+    end)
+    local server_errorText = DockAI.errorText
+    DockAI.errorText = function(self, code)
+        if self:isDirect() then
+            if code == "all_keys_failed" then
+                return self:tr("Pollinations ist gerade ausgelastet. Bitte versuche es in einer Minute noch einmal.",
+                    "Pollinations is busy right now. Please try again in a minute.")
+            elseif code == "no_keys" or code == "auth_required" then
+                return self:tr("DockAI konnte Pollinations nicht erreichen.", "DockAI could not reach Pollinations.")
+            end
+        end
+        return server_errorText(self, code)
     end
     return DockAI
 end

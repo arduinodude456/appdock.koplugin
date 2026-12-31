@@ -43,6 +43,7 @@ Setup.REPO_URL = "https://github.com/arduinodude456/appdock.koplugin"
 
 local STRINGS = {
     en = {
+        user_title = "What's your name?", user_text = "Your name appears on the lock screen.", user_hint = "User name", pin_title = "Set a PIN", pin_text = "Optional: 4 to 8 digits protect your device.", pin_again = "Repeat the PIN to confirm", pin_mismatch = "The PINs do not match.", pin_saved = "PIN set ✓", pin_delete = "Delete", inkui_title = "New: InkUI", inkui_text = "The new interface, made like ink on paper:\n• Icons grow smoothly under your finger\n• Ink flows across the screen when a page opens\n• Switches, check marks and rows visibly respond\n• Fast E-Ink colors without flashing", quickhelp_title = "Quick help", quickhelp_text = "Inside an app, swipe in from the left edge. Tap the ink ball with the “?” for help on the current page.", gameshub_title = "Games Hub", gameshub_text = "All installed games in one place, with pictures and a big tile to keep playing. Needs a TBS account.", store_title = "App Store", store_text = "Get new apps, games, widgets and designs, and keep them up to date.", keyboard_title = "AppDock Keyboard", keyboard_text = "Swipe over the letters instead of typing, with suggestions, emoji and clipboard. Long-press for digits and accents.", conflict_title = "Incompatible plugin found: %s!", conflict_text = "Uninstall or disable?", conflict_remove = "Uninstall", conflict_disable = "Disable", conflict_later = "Later", conflict_done = "Done. Restart KOReader after setup.",
         lang_name = "English",
         welcome = "Welcome!",
         welcome_sub = "Let's set up AppDock on your reader.",
@@ -111,6 +112,7 @@ local STRINGS = {
         theme_lavender = "Lavender", theme_ocean = "Ocean", theme_forest = "Forest", theme_sunset = "Sunset",
     },
     de = {
+        user_title = "Wie heißt du?", user_text = "Dein Name erscheint auf dem Sperrbildschirm.", user_hint = "Nutzername", pin_title = "PIN festlegen", pin_text = "Optional: 4 bis 8 Ziffern schützen dein Gerät.", pin_again = "PIN zur Bestätigung wiederholen", pin_mismatch = "Die PINs stimmen nicht überein.", pin_saved = "PIN festgelegt ✓", pin_delete = "Löschen", inkui_title = "Neu: InkUI", inkui_text = "Die neue Oberfläche, gemacht wie Tinte auf Papier:\n• Symbole wachsen sanft unter dem Finger\n• Tinte fließt beim Öffnen einer Seite über den Bildschirm\n• Schalter, Häkchen und Zeilen antworten sichtbar\n• Schnelle E-Ink-Farben ohne Flackern", quickhelp_title = "Schnellhilfe", quickhelp_text = "Wische in einer App vom linken Rand nach innen. Tippe auf den Tintenball mit dem „?“ und du bekommst Hilfe zur aktuellen Seite.", gameshub_title = "Games Hub", gameshub_text = "Alle installierten Spiele an einem Ort, mit Bildern und großer Kachel zum Weiterspielen. Dafür brauchst du ein TBS-Konto.", store_title = "App Store", store_text = "Lade neue Apps, Spiele, Widgets und Designs herunter und halte sie mit Updates aktuell.", keyboard_title = "AppDock Keyboard", keyboard_text = "Über die Buchstaben wischen statt tippen, Wortvorschläge, Emojis und Zwischenablage. Lange drücken für Zahlen und Umlaute.", conflict_title = "Inkompatibles Plugin gefunden: %s!", conflict_text = "Deinstallieren oder deaktivieren?", conflict_remove = "Deinstallieren", conflict_disable = "Deaktivieren", conflict_later = "Später", conflict_done = "Erledigt. Starte KOReader nach der Einrichtung neu.",
         lang_name = "Deutsch",
         welcome = "Willkommen!",
         welcome_sub = "Richten wir AppDock auf deinem Lesegerät ein.",
@@ -284,8 +286,8 @@ local SetupScreen = InputContainer:extend{
 }
 
 local PAGE_ORDER = {
-    "welcome", "copy", "account", "recovery", "search", "legal",
-    "appearance", "device", "extras", "wiki", "done",
+    "welcome", "copy", "user", "pin", "account", "recovery", "search", "legal",
+    "appearance", "device", "extras", "inkui", "quickhelp", "gameshub", "store", "keyboard", "wiki", "done",
 }
 Setup.PAGE_ORDER = PAGE_ORDER
 
@@ -319,6 +321,8 @@ function SetupScreen:init()
         want_wiki = false,
     }
     self.account_name = ""
+    self.username = settings.lockscreen and settings.lockscreen.profile_name or ""
+    self.pin, self.pin_first = "", nil
     self.account_status = self.signed_in and "signed_in" or nil
     self.ges_events = { TapSetup = { GestureRange:new{ ges = "tap", range = self.dimen } } }
     if Device.hasKeys and Device:hasKeys() and Device.input and Device.input.group
@@ -461,14 +465,22 @@ function SetupScreen:_link(label, x, y, align, fn)
     return size.h
 end
 
-function SetupScreen:_icon(glyph, y)
-    local c = self.c
-    local size = px(32)
-    local text = TextWidget:new{ text = glyph, face = self:_font(15, true), fgcolor = c.accent, bold = true, padding = 0 }
-    self:_box(math.floor(self.x + (self.w - size) / 2), y, size, size, {
-        border = math.max(1, px(2)), color = c.accent, radius = math.floor(size / 2), fill = c.bg, child = text,
-    })
-    return size
+local DENSE = { legal = .15, appearance = .14, extras = .18, pin = .13, search = .22, inkui = .24, recovery = .2 }
+
+-- The colourful picture of the current page (assets/setup/<page>.png, 2:1).
+function SetupScreen:_icon(_, y)
+    local here = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
+    local h = math.min(math.floor(self.h * (DENSE[self.page] or .34)), math.floor(self.cw / 2))
+    local ok, image = pcall(function()
+        return require("ui/widget/imagewidget"):new{
+            file = here .. "assets/setup/" .. self.page .. ".png",
+            width = self.cw, height = h, scale_factor = 0,
+        }
+    end)
+    if not ok then return 0 end
+    image.overlap_offset = { self.cx, y }
+    self.layers[#self.layers + 1] = image
+    return h
 end
 
 function SetupScreen:_divider(y)
@@ -540,16 +552,22 @@ end
 
 function SetupScreen:build()
     local c = palette()
+    local hues = { { 30, 110, 235 }, { 200, 30, 170 }, { 0, 140, 80 }, { 225, 40, 70 }, { 220, 100, 0 } }
+    local index = 1
+    for i, id in ipairs(PAGE_ORDER) do if id == self.page then index = i end end
+    local hue = hues[(index - 1) % #hues + 1]
+    c.accent = rgb(hue[1], hue[2], hue[3], c.accent)
+    c.border = c.accent
     self.c = c
     self.layers = {}
     self.hits = {}
     local W, H = self.dimen.w, self.dimen.h
     local margin = math.max(px(14), math.floor(W * 0.05))
     local card_w = math.min(W - 2 * margin, px(560))
-    local card_h = math.min(H - 2 * margin - px(16), math.max(px(340), math.floor(card_w * 1.6)))
+    local card_h = H - 2 * margin - px(16)
     local card_x = math.floor((W - card_w) / 2)
     local card_y = math.floor((H - card_h) / 2) - px(8)
-    local pad = px(24)
+    local pad = px(20)
     self.x, self.y, self.w, self.h = card_x, card_y, card_w, card_h
     self.cx, self.cw = card_x + pad, card_w - 2 * pad
     self.top, self.bottom = card_y + pad, card_y + card_h - pad
@@ -559,7 +577,7 @@ function SetupScreen:build()
         CenterContainer:new{ dimen = Geom:new{ w = W, h = H }, HorizontalSpan:new{ width = 0 } },
     }
     self:_box(card_x, card_y, card_w, card_h, {
-        border = math.max(1, px(1)), color = c.border, radius = px(4), fill = c.bg,
+        border = math.max(2, px(3)), color = c.border, radius = px(18), fill = c.bg,
     })
 
     local builder = self["_page_" .. self.page]
@@ -575,7 +593,7 @@ function SetupScreen:_dots()
     for _, id in ipairs(PAGE_ORDER) do
         if self:_visible(id) and id ~= "recovery" then order[#order + 1] = id end
     end
-    local gap, size = px(12), px(6)
+    local gap, size = px(6), px(6)
     local total = #order * size + (#order - 1) * gap
     local y = self.y + self.h + px(14)
     if y + size > self.dimen.h - px(6) then return end
@@ -608,7 +626,8 @@ end
 
 function SetupScreen:_page_welcome()
     local c = self.c
-    local y = self.y + math.floor(self.h * 0.30)
+    local y = self.top
+    y = y + self:_icon(nil, y) + px(24)
     y = y + self:_text(self:t("welcome"), y, 28, c.ink, false, "center") + px(8)
     y = y + self:_text(self:t("welcome_sub"), y, 11, c.muted, false, "center") + px(40)
     local label = self:t("lang_name") .. "  ▾"
@@ -741,10 +760,17 @@ function SetupScreen:_page_appearance()
     y = y + self:_text(self:t("appearance_title"), y, 22, c.ink, false, "center") + px(6)
     y = y + self:_para(self:t("appearance_text"), y, 11, c.muted) + px(8)
     y = y + self:_text(self:t("theme"), y, 10, c.muted, true, "left") + px(2)
-    for _, theme in ipairs(self:_themeList()) do
-        y = y + self:_row(y, { label = self:_themeTitle(theme), checked = self.choice.theme == theme.id,
-            fn = function() self.choice.theme = theme.id; self:refresh() end })
+    local col_w, chip_h = math.floor((self.cw - px(8)) / 2), px(36)
+    local themes = self:_themeList()
+    for n, theme in ipairs(themes) do
+        local x = self.cx + (n - 1) % 2 * (col_w + px(8))
+        local row_y = y + math.floor((n - 1) / 2) * (chip_h + px(6))
+        local on = self.choice.theme == theme.id
+        self:_box(x, row_y, col_w, chip_h, { fill = on and c.accent or c.bg, border = px(2), color = c.accent, radius = px(12) })
+        self:_text(self:_themeTitle(theme), row_y + px(9), 12, on and c.on_accent or c.ink, true, "center", x, col_w)
+        self:_hit(x, row_y, col_w, chip_h, function() self.choice.theme = theme.id; self:refresh() end)
     end
+    y = y + math.ceil(#themes / 2) * (chip_h + px(6))
     y = y + px(6)
     y = y + self:_text(self:t("shape"), y, 10, c.muted, true, "left") + px(2)
     y = y + self:_row(y, { label = self:t("shape_rounded"), checked = self.choice.logo_shape == "rounded",
@@ -802,6 +828,147 @@ function SetupScreen:_page_wiki()
         { label = self:t("open_wiki"), fn = function() self.choice.want_wiki = true; self:goNext() end })
 end
 
+function SetupScreen:_page_user()
+    local c, y = self.c, self.top
+    y = y + self:_icon(nil, y) + px(16)
+    y = y + self:_text(self:t("user_title"), y, 24, c.ink, true, "center") + px(8)
+    y = y + self:_para(self:t("user_text"), y, 12, c.muted) + px(16)
+    self:_field(y, self.username, self:t("user_hint"), function()
+        self:_prompt(self:t("user_title"), self:t("user_hint"), self.username, function(value)
+            if value then self.username = value:sub(1, 36) end
+            self:refresh()
+        end)
+    end)
+    self:_footer({ label = self:t("back"), fn = function() self:goBack() end },
+        { label = self:t("next"), enabled = self.username ~= "", fn = function() self:goNext() end })
+end
+
+-- Own number pad: the PIN is entered twice and never shown.
+function SetupScreen:_page_pin()
+    local c, y = self.c, self.top
+    y = y + self:_icon(nil, y) + px(8)
+    y = y + self:_text(self:t("pin_title"), y, 22, c.ink, true, "center") + px(4)
+    local hint = self.new_pin and "pin_saved" or (self.pin_first and "pin_again" or "pin_text")
+    y = y + self:_para(self:t(hint), y, 11, c.muted) + px(8)
+    y = y + self:_text(#self.pin > 0 and string.rep("●", #self.pin) or "– – – –", y, 20, c.accent, true, "center") + px(8)
+    local footer = math.floor(px(46) * math.min(self.text_scale, 1.15))
+    local gap = px(8)
+    local kw = math.floor((self.cw - 2 * gap) / 3)
+    local kh = math.min(px(48), math.floor((self.bottom - footer - y - 5 * gap) / 4))
+    local keys = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "OK" }
+    for n, key in ipairs(keys) do
+        local x = self.cx + (n - 1) % 3 * (kw + gap)
+        local ky = y + math.floor((n - 1) / 3) * (kh + gap)
+        self:_box(x, ky, kw, kh, { border = px(2), color = c.accent, radius = px(14), fill = c.bg })
+        self:_text(key, ky + math.floor((kh - px(20)) / 2), 16, c.ink, true, "center", x, kw)
+        self:_hit(x, ky, kw, kh, function() self:_pinKey(key) end)
+    end
+    self:_footer({ label = self:t("back"), fn = function() self.pin, self.pin_first = "", nil; self:goBack() end },
+        { label = self:t(self.new_pin and "next" or "skip"), fn = function()
+            self.pin, self.pin_first = "", nil
+            self:goNext()
+        end })
+end
+
+function SetupScreen:_pinKey(key)
+    if key == "⌫" then
+        self.pin = self.pin:sub(1, -2)
+    elseif key ~= "OK" then
+        if #self.pin < 8 then self.pin = self.pin .. key; self.new_pin = nil end
+    elseif #self.pin >= 4 then
+        if not self.pin_first then
+            self.pin_first, self.pin = self.pin, ""
+        elseif self.pin == self.pin_first then
+            self.new_pin, self.pin, self.pin_first = self.pin, "", nil
+        else
+            self.pin, self.pin_first = "", nil
+            self:_info(self:t("pin_mismatch"))
+        end
+    end
+    self:refresh()
+end
+
+for _, id in ipairs({ "inkui", "quickhelp", "gameshub", "store", "keyboard" }) do
+    SetupScreen["_page_" .. id] = function(self)
+        local c, y = self.c, self.top
+        y = y + self:_icon(nil, y) + px(16)
+        y = y + self:_text(self:t(id .. "_title"), y, 24, c.accent, true, "center") + px(12)
+        self:_para(self:t(id .. "_text"), y, 13, c.ink, id == "inkui" and "left" or "center")
+        self:_footer({ label = self:t("back"), fn = function() self:goBack() end },
+            { label = self:t("next"), fn = function() self:goNext() end })
+    end
+end
+
+-- Silent check for other launchers that fight with AppDock.
+local CONFLICTS = { zenui = "ZenUI", zenos = "ZenUI", zenuiplugin = "ZenUI", simpleui = "SimpleUI" }
+
+function Setup.findConflicts()
+    local found = {}
+    local lfs = safeRequire("libs/libkoreader-lfs")
+    if not lfs then return found end
+    local disabled = G_reader_settings and G_reader_settings:readSetting("plugins_disabled") or {}
+    local roots = { "plugins" }
+    local DataStorage = safeRequire("datastorage")
+    if DataStorage then roots[#roots + 1] = DataStorage:getDataDir() .. "/plugins" end
+    local seen = {}
+    for _, root in ipairs(roots) do
+        pcall(function()
+            for entry in lfs.dir(root) do
+                local name = entry:match("^(.+)%.koplugin$")
+                local label = name and CONFLICTS[name:lower():gsub("[_%-%s]", "")]
+                if label and not disabled[name] then
+                    -- data dir and program dir can be the same folder
+                    local item = seen[name]
+                    if not item then
+                        item = { name = name, label = label, paths = {} }
+                        seen[name] = item
+                        found[#found + 1] = item
+                    end
+                    item.paths[#item.paths + 1] = root .. "/" .. entry
+                end
+            end
+        end)
+    end
+    return found
+end
+
+function SetupScreen:_askConflicts(list, index)
+    local item, Dialogs = list[index], self:_dialogs()
+    if not item or not Dialogs or not Dialogs.ButtonDialog then return end
+    local dialog
+    local function nextOne()
+        UIManager:close(dialog)
+        self:_afterClose(function() self:_askConflicts(list, index + 1) end)
+    end
+    local function disable()
+        local disabled = G_reader_settings:readSetting("plugins_disabled") or {}
+        disabled[item.name] = true
+        G_reader_settings:saveSetting("plugins_disabled", disabled)
+        G_reader_settings:flush()
+        self.needs_restart = true
+    end
+    dialog = Dialogs.ButtonDialog:new{
+        title = string.format(self:t("conflict_title"), item.label),
+        text = self:t("conflict_text"),
+        buttons = {
+            { { text = self:t("conflict_remove"), callback = function()
+                disable()
+                local util = safeRequire("ffi/util")
+                for _, path in ipairs(item.paths) do
+                    if util then pcall(util.purgeDir, path) end
+                end
+                nextOne()
+                self:_info(self:t("conflict_done"))
+            end } },
+            { { text = self:t("conflict_disable"), callback = function()
+                disable(); nextOne(); self:_info(self:t("conflict_done"))
+            end } },
+            { { text = self:t("conflict_later"), callback = nextOne } },
+        },
+    }
+    UIManager:show(dialog)
+end
+
 function SetupScreen:_summary()
     local theme_title = self.choice.theme
     for _, theme in ipairs(self:_themeList()) do
@@ -821,7 +988,8 @@ end
 
 function SetupScreen:_page_done()
     local c = self.c
-    local y = self.y + math.floor(self.h * 0.22)
+    local y = self.top
+    y = y + self:_icon(nil, y) + px(24)
     y = y + self:_text(self:t("done_title"), y, 28, c.ink, false, "center") + px(18)
     for _, line in ipairs(self:_summary()) do
         y = y + self:_text(line, y, 11, c.muted, false, "center") + px(4)
@@ -846,7 +1014,7 @@ function SetupScreen:_chooseLanguage()
     local dialog
     local buttons = {}
     for _, code in ipairs({ "en", "de" }) do
-        buttons[#buttons + 1] = { { text = STRINGS[code].lang_name .. (code == self.lang and "  ✓" or ""), callback = function()
+        buttons[#buttons + 1] = { { radio = true, checked = code == self.lang, text = STRINGS[code].lang_name, callback = function()
             UIManager:close(dialog)
             self.lang = code
             self:_afterClose(function() self:refresh() end)
@@ -952,7 +1120,7 @@ function SetupScreen:_createAccount()
     local Account = safeRequire("appdock_tbs_account")
     if not Account or type(Account.register) ~= "function" then self:_info(self:t("failed")); return end
     self:_withNetwork(function()
-        local name = self.account_name ~= "" and self.account_name or (self.device.name ~= "" and self.device.name or "AppDock")
+        local name = self.account_name ~= "" and self.account_name or (self.username ~= "" and self.username or "AppDock")
         local created, err = Account.register(self.appdock, name, self.device.name)
         if not created then
             self:_info(err or self:t("failed"))
@@ -990,7 +1158,7 @@ function SetupScreen:_restoreAccount()
                 self.signed_in = true
                 self.account_status = "signed_in"
                 self:_info(self:t("restore_done"))
-                self:goTo("search")
+                self:goTo("user")
             end)
         end)
     end)
@@ -1025,6 +1193,15 @@ function SetupScreen:apply()
     if appdock.setSleepScreenEnabled then try(appdock.setSleepScreenEnabled, appdock, choice.sleepscreen) end
     if appdock.setPowerSaving then try(appdock.setPowerSaving, appdock, choice.power_saving) end
     if appdock.setKeyboardLanguage then try(appdock.setKeyboardLanguage, appdock, self.lang) end
+    if self.username ~= "" and appdock.setLockscreenProfile then
+        local lock = appdock.settings.lockscreen or {}
+        try(function()
+            if not appdock:setLockscreenProfile(self.username, lock.profile_image_path) then
+                appdock:setLockscreenProfile(self.username)
+            end
+        end)
+    end
+    if self.new_pin and appdock.setLockscreen then try(appdock.setLockscreen, appdock, "pin", self.new_pin) end
     if appdock.completeSetup then try(appdock.completeSetup, appdock, { language = self.lang }) end
 end
 
@@ -1033,11 +1210,12 @@ function SetupScreen:finish()
     self._finished = true
     self:apply()
     local appdock, want_wiki = self.appdock, self.choice.want_wiki
-    local on_done, lang = self.on_done, self.lang
+    local on_done, lang, restart = self.on_done, self.lang, self.needs_restart
     UIManager:close(self)
     UIManager:nextTick(function()
         if on_done then on_done(true) end
         if want_wiki then Setup.openWiki(appdock, lang) end
+        if restart and UIManager.askForRestart then UIManager:askForRestart() end
     end)
 end
 
@@ -1089,6 +1267,10 @@ function Setup.show(appdock, on_done, options)
     local screen = SetupScreen:new{ appdock = appdock, on_done = on_done, options = options }
     UIManager:show(screen)
     Setup._current = screen
+    UIManager:nextTick(function()
+        local found = Setup.findConflicts()
+        if #found > 0 then screen:_askConflicts(found, 1) end
+    end)
     return true
 end
 

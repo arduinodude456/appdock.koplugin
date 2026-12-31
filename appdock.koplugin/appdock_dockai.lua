@@ -13,8 +13,9 @@ DockAI.__index = DockAI
 DockAI.DEFAULT_DAILY_LIMIT = 25
 DockAI.DEFAULT_WEEKLY_LIMIT = 100
 DockAI.MAX_LIMIT = 100000
-DockAI.DEFAULT_MODEL = "llama-3.3-70b-versatile"
-DockAI.FALLBACK_MODELS = { "llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "openai/gpt-oss-120b" }
+-- Provider: Pollinations text API (the same one the Sprachassistent sketch uses).
+DockAI.DEFAULT_MODEL = "openai"
+DockAI.FALLBACK_MODELS = { "openai" }
 DockAI.ADMIN_SESSION_SECONDS = 300
 DockAI.RATE_LIMIT_REST = 60
 DockAI.KEY_FILES = { "/mnt/onboard/dockai_keys.txt", "/mnt/us/dockai_keys.txt", "dockai_keys.txt" }
@@ -161,6 +162,18 @@ local function openStore()
 end
 
 local function defaultTransport(url, headers, body)
+    -- Inside an Async coroutine (see the send handler) the request runs in a
+    -- subprocess and the UI stays responsive; otherwise this falls through to
+    -- the original blocking request below.
+    local Async = require("appdock_async")
+    if Async.active() then
+        local code, response_body, response_headers = Async.http{
+            url = url, method = body and "POST" or "GET", headers = headers, body = body,
+            connect_timeout = 15, max_time = 90,
+        }
+        if not code then return nil, tostring(response_body) end
+        return code, response_body, response_headers
+    end
     local https = require("ssl.https")
     local ltn12 = require("ltn12")
     local socketutil = require("socketutil")
@@ -395,7 +408,10 @@ end
 ----------------------------------------------------------------------
 function DockAI:getModel()
     local model = self:_get("model", DockAI.DEFAULT_MODEL)
-    if type(model) ~= "string" or model == "" then model = DockAI.DEFAULT_MODEL end
+    -- A model saved by an older (Groq) release is no longer valid.
+    local known = false
+    for _, id in ipairs(DockAI.FALLBACK_MODELS) do if id == model then known = true end end
+    if type(model) ~= "string" or not known then model = DockAI.DEFAULT_MODEL end
     return model
 end
 
@@ -630,19 +646,19 @@ end
 
 function DockAI:errorText(code)
     if code == "no_keys" then
-        return self:tr("DockAI ist noch nicht eingerichtet. Der Admin kann unter Einstellungen > DockAI Groq-API-Keys hinzufügen.",
-            "DockAI is not set up yet. The admin can add Groq API keys under Settings > DockAI.")
+        return self:tr("DockAI ist noch nicht eingerichtet. Bitte versuche es später noch einmal.",
+            "DockAI is not set up yet. Please try again later.")
     elseif code == "network" then
-        return self:tr("Keine Verbindung zu Groq. Prüfe das WLAN und versuche es noch einmal. Diese Nachricht zählt nicht zu deinem Limit.",
-            "Could not reach Groq. Check your Wi-Fi and try again. This message did not count towards your limit.")
+        return self:tr("Keine Verbindung zum KI-Dienst. Prüfe das WLAN und versuche es noch einmal. Diese Nachricht zählt nicht zu deinem Limit.",
+            "Could not reach the AI service. Check your Wi-Fi and try again. This message did not count towards your limit.")
     elseif code == "all_keys_failed" then
-        return self:tr("Alle API-Keys sind gerade ausgelastet oder ungültig. Bitte versuche es in einer Minute noch einmal. Diese Nachricht zählt nicht zu deinem Limit.",
-            "All API keys are busy or invalid right now. Please try again in a minute. This message did not count towards your limit.")
+        return self:tr("Der KI-Dienst ist gerade ausgelastet. Bitte versuche es in einer Minute noch einmal. Diese Nachricht zählt nicht zu deinem Limit.",
+            "The AI service is busy right now. Please try again in a minute. This message did not count towards your limit.")
     elseif code == "model" then
         return self:tr("Das gewählte Modell ist nicht verfügbar. Wähle oben ein anderes Modell.",
             "The selected model is not available. Pick another model at the top.")
     end
-    return self:tr("Die Antwort von Groq war unlesbar. Bitte versuche es noch einmal.", "Groq's answer could not be read. Please try again.")
+    return self:tr("Die Antwort der KI war unlesbar. Bitte versuche es noch einmal.", "The AI's answer could not be read. Please try again.")
 end
 
 ----------------------------------------------------------------------
@@ -808,12 +824,46 @@ function DockAI:_toast(text)
 end
 
 function DockAI:showModelPicker(after)
+    -- Opened from Settings: show the models as a settings page, not a dialog.
+    local manager = self.appdock and self.appdock.dapp_manager
+    if manager and manager._settings_instance and manager.openSettingsPage and not self._model_page_disabled then
+        local current_page
+        current_page = {
+            title = self:tr("Modell wählen", "Choose a model"),
+            rows = function()
+                local current = self:getModel()
+                local rows = {}
+                for _i, id in ipairs(self:modelList()) do
+                    rows[#rows + 1] = { title = id, indicator = "radio", checked = id == current, show_state = false,
+                        callback = function()
+                            self:setModel(id)
+                            if after then after() end
+                            if manager._settings_context and manager._settings_context.requestRebuild then
+                                manager._settings_context.requestRebuild("ui")
+                            end
+                        end }
+                end
+                rows[#rows + 1] = { title = self:tr("Modellliste aktualisieren", "Refresh model list"), show_state = false,
+                    section = self:tr("Liste", "List"),
+                    callback = function()
+                        local models, err = self:refreshModels()
+                        self:_toast(models and string.format(self:tr("%d Modelle gefunden.", "%d models found."), #models)
+                            or self:errorText(err == "no_keys" and "no_keys" or "network"))
+                        if manager._settings_context and manager._settings_context.requestRebuild then
+                            manager._settings_context.requestRebuild("ui")
+                        end
+                    end }
+                return rows
+            end,
+        }
+        if manager:openSettingsPage(manager._settings_instance, manager._settings_context, current_page) then return end
+    end
     local U = ui()
     local dialog
     local buttons = {}
     local current = self:getModel()
     for _, id in ipairs(self:modelList()) do
-        buttons[#buttons + 1] = { { text = (id == current and "✓ " or "") .. id, callback = function()
+        buttons[#buttons + 1] = { { radio = true, checked = (id == current) and true or false, text = id, callback = function()
             self:setModel(id)
             U.UIManager:close(dialog)
             if after then after() end
@@ -937,7 +987,7 @@ function DockAI:showAdminDialog(refresh)
     local buttons = {
         { { text = self:tr("API-Key hinzufügen", "Add API key"), callback = function()
             U.UIManager:close(dialog)
-            self:_promptText(self:tr("Groq API-Key", "Groq API key"), "gsk_…", "", nil, function(text)
+            self:_promptText(self:tr("Pollinations API-Key (optional)", "Pollinations API key (optional)"), "sk_…", "", nil, function(text)
                 local ok, reason = self:addKey(text)
                 self:_toast(ok and self:tr("Key gespeichert.", "Key saved.")
                     or (reason == "duplicate" and self:tr("Diesen Key gibt es schon.", "This key already exists.")
@@ -1266,7 +1316,7 @@ function DockAI:buildPane(instance, context)
         persist()
         rebuild()
         -- Let the "thinking" screen paint before the blocking request runs.
-        UIManager:scheduleIn(0.3, function()
+        UIManager:scheduleIn(0.3, require("appdock_async").coroutinize(function()
             local ok, reply, code = pcall(function() return self:complete(chat.messages) end)
             state.busy = false
             if ok and reply then
@@ -1279,7 +1329,7 @@ function DockAI:buildPane(instance, context)
             end
             pcall(persist)
             rebuild()
-        end)
+        end))
     end
 
     local function openKeyboard()

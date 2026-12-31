@@ -518,9 +518,49 @@ function LockScreen:_refresh(mode)
     UIManager:setDirty(self, mode or "ui")
 end
 
+-- Unlocking fades the lockscreen out into the homescreen instead of cutting to it.
+-- Order matters: the lockscreen is captured while it is still on screen, the homescreen
+-- is built (but not yet painted) and rendered offscreen, then Anim.run dissolves one into
+-- the other. Anything that is not possible (animations off, boot sequence instead of the
+-- homescreen, render failure) falls back to the plain switch.
 function LockScreen:_unlock()
+    if self._unlocking then return end
+    self._unlocking = true
+    local callback = self.on_unlock
+    local appdock = self.appdock
+    local fade_old, rect, Anim
+    if callback and appdock and self.mode ~= "standby" then
+        local ok_anim, anim = pcall(require, "appdock_anim")
+        if ok_anim and anim and anim.enabled(appdock) then
+            Anim = anim
+            rect = Anim.screenRect()
+            local captured, snapshot = pcall(Anim.capture, rect)
+            if captured then fade_old = snapshot end
+        end
+    end
     UIManager:close(self)
-    UIManager:nextTick(function() if self.on_unlock then self.on_unlock() end end)
+    if not fade_old then
+        UIManager:nextTick(function() if callback then callback() end end)
+        return
+    end
+    local previous_home = appdock._last_home
+    local ok_cb, err = pcall(callback)
+    if not ok_cb then require("logger").warn("AppDock unlock: homescreen callback failed", err) end
+    local home = appdock._last_home
+    if not ok_cb or not home or home == previous_home then
+        Anim.free(fade_old)    -- e.g. the boot sequence runs first: no fade, normal flow
+        return
+    end
+    local fade_new = Anim.render(home, rect)
+    if not fade_new then
+        Anim.free(fade_old)
+        return
+    end
+    Anim.run{
+        region = rect, frames = 5, interval = 0.02, ease = Anim.easeInOut,
+        draw = function(bb, t) Anim.drawDissolve(bb, fade_old, fade_new, rect, t) end,
+        cleanup = function() Anim.free(fade_old); Anim.free(fade_new) end,
+    }
 end
 
 function LockScreen:_setStage(stage)

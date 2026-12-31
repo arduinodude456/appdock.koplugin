@@ -1340,9 +1340,10 @@ local ToolButton = InputContainer:extend{
 function ToolButton:init()
     self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
     if self.label and self.width >= safeScale(38) and self.height >= safeScale(28) then
+        self.label_big = self.width >= safeScale(60)
         self.label_widget = TextWidget:new{
             text = self.label,
-            face = Font:getFace("smallinfofont", safeScale(9)),
+            face = Font:getFace("smallinfofont", safeScale(self.width >= safeScale(60) and 11 or 9)),
             max_width = max(1, self.width - safeScale(4)),
             padding = 0,
         }
@@ -1364,7 +1365,7 @@ function ToolButton:paintTo(bb, x, y)
     local outline = disabled and SOFT_OFF or (self.active and Blitbuffer.COLOR_BLACK or SOFT_EDGE)
     bb:paintRect(x, y, w, h, Blitbuffer.COLOR_WHITE)
     roundBox(bb, x, y, w, h, floor(min(w, h) * 0.38), background, outline, inset)
-    local label_height = self.label_widget and safeScale(12) or 0
+    local label_height = self.label_widget and safeScale(self.label_big and 15 or 12) or 0
     local icon_height = max(1, h - label_height)
     paintGlyph(bb, x, y, w, icon_height, self.symbol, ink)
     if self.label_widget then
@@ -1485,6 +1486,12 @@ local Backdrop = Widget:extend{ width = nil, height = nil }
 function Backdrop:init() self.dimen = Geom:new{ w = self.width, h = self.height } end
 function Backdrop:paintTo(bb, x, y)
     bb:paintRect(x, y, self.width, self.height, Blitbuffer.COLOR_WHITE)
+end
+
+local Divider = Widget:extend{ width = 2, height = 0 }
+function Divider:init() self.dimen = Geom:new{ w = self.width, h = self.height } end
+function Divider:paintTo(bb, x, y)
+    bb:paintRect(x, y + floor(self.height * .12), self.width, floor(self.height * .76), SOFT_OFF)
 end
 
 local Outline = Widget:extend{ width = nil, height = nil, thickness = 2 }
@@ -3326,11 +3333,33 @@ function Draw:saveProject()
     return path
 end
 
+-- Newest file first, without spawning `ls` (a process start costs tens of
+-- milliseconds on the Kobo and blocks the UI). Returns { { name, time }, ... }.
+function Draw.listNewestFirst(dir, accept)
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs or not lfs then return {} end
+    local ok_dir, iter, state = pcall(lfs.dir, dir)
+    if not ok_dir then return {} end
+    local items = {}
+    for name in iter, state do
+        if name ~= "." and name ~= ".." and (not accept or accept(name)) then
+            local attr = lfs.attributes(dir .. "/" .. name)
+            if attr and attr.mode == "file" then items[#items + 1] = { name = name, time = attr.modification or 0 } end
+        end
+    end
+    table.sort(items, function(a, b)
+        if a.time ~= b.time then return a.time > b.time end
+        return a.name < b.name
+    end)
+    return items
+end
+
+local function isAdrawName(name) return name:lower():match("%.adraw$") ~= nil end
+
 function Draw:loadLatestProject()
     local dir = self:projectDirectory()
-    local pipe = io.popen("ls -1t " .. string.format("%q", dir) .. "/*.adraw 2>/dev/null", "r")
-    local path = pipe and pipe:read("*l")
-    if pipe then pipe:close() end
+    local newest = Draw.listNewestFirst(dir, isAdrawName)[1]
+    local path = newest and (dir .. "/" .. newest.name)
     if not path then return nil, _('No saved AppDock Draw project was found.') end
     local f, err = io.open(path, "rb")
     if not f then return nil, err end
@@ -3357,18 +3386,15 @@ end
 
 function Draw:listProjects(limit)
     local dir = self:projectDirectory()
-    local pipe = io.popen("ls -1t " .. string.format("%q", dir) .. "/*.adraw 2>/dev/null", "r")
     local list = {}
-    if pipe then
-        for path in pipe:lines() do
-            local y, mo, d, hh, mi = path:match("drawing%-(%d%d%d%d)(%d%d)(%d%d)%-(%d%d)(%d%d)%d%d")
-            list[#list + 1] = {
-                path = path,
-                label = y and string.format("%s-%s-%s  %s:%s", y, mo, d, hh, mi) or (path:match("([^/]+)$") or path),
-            }
-            if #list >= (limit or 8) then break end
-        end
-        pipe:close()
+    for _index, item in ipairs(Draw.listNewestFirst(dir, isAdrawName)) do
+        local path = dir .. "/" .. item.name
+        local y, mo, d, hh, mi = path:match("drawing%-(%d%d%d%d)(%d%d)(%d%d)%-(%d%d)(%d%d)%d%d")
+        list[#list + 1] = {
+            path = path,
+            label = y and string.format("%s-%s-%s  %s:%s", y, mo, d, hh, mi) or (path:match("([^/]+)$") or path),
+        }
+        if #list >= (limit or 8) then break end
     end
     return list
 end
@@ -4413,9 +4439,16 @@ function Draw:buildPane(instance, context)
     local tool_buttons, swatches = {}, {}
     local style_chip, zoom_chip, undo_button, redo_button, status, finger_button
 
+    local HINTS = {
+        eraser = _("Touch an object to erase it"), lasso = _("Circle objects to select them"),
+        line = _("Drag to draw a line"), rect = _("Drag to draw a rectangle"), circle = _("Drag from the center"),
+        ellipse = _("Drag to draw an ellipse"), fill = _("Tap inside a closed shape"),
+        hand = _("Drag to move the page"), ocr = _("Circle handwriting to turn it into text"),
+    }
     local function statusString()
         local text = string.format("%s · %s · %d px · %d%%", TOOL_LABELS[self.tool] or _("Pen"),
             (BRUSH[self.brush] or BRUSH.pen).label, self.brush_size or 1, floor((self.zoom or 1) * 100 + 0.5))
+        if HINTS[self.tool] then text = (TOOL_LABELS[self.tool] or "") .. " · " .. HINTS[self.tool] end
         if self.dirty then text = text .. " · " .. _("unsaved") end
         if self:fingerIgnored() then text = text .. " · " .. _("pen only") end
         return text
@@ -4423,11 +4456,13 @@ function Draw:buildPane(instance, context)
     local function styleText()
         return string.format("%s · %d px", (BRUSH[self.brush] or BRUSH.pen).label, self.brush_size or 1)
     end
+    local refreshGroups
     local function refreshTools()
         for tool, button in pairs(tool_buttons) do
             button:setActive(self.tool == tool)
             paintDirect(button)
         end
+        if refreshGroups then refreshGroups() end
     end
     local function refreshColors()
         for index, swatch in ipairs(swatches) do
@@ -4696,17 +4731,14 @@ function Draw:buildPane(instance, context)
         local dirs = { "/mnt/onboard/Images", "/mnt/onboard", self:projectDirectory() }
         local found, seen = {}, {}
         for _index, dir in ipairs(dirs) do
-            local pipe = io.popen("ls -1t " .. string.format("%q", dir) .. " 2>/dev/null", "r")
-            if pipe then
-                for name in pipe:lines() do
-                    local lower = name:lower()
-                    if lower:match("%.jpe?g$") or lower:match("%.png$") then
-                        local path = dir .. "/" .. name
-                        if not seen[path] then seen[path] = true; found[#found + 1] = path end
-                    end
-                    if #found >= 30 then break end
-                end
-                pipe:close()
+            local images = Draw.listNewestFirst(dir, function(name)
+                local lower = name:lower()
+                return lower:match("%.jpe?g$") ~= nil or lower:match("%.png$") ~= nil
+            end)
+            for _i, item in ipairs(images) do
+                local path = dir .. "/" .. item.name
+                if not seen[path] then seen[path] = true; found[#found + 1] = path end
+                if #found >= 30 then break end
             end
         end
         return found
@@ -4865,45 +4897,87 @@ function Draw:buildPane(instance, context)
         })
     end
 
-    -- Tool strip ------------------------------------------------------------------
-    local slots = #TOOL_ORDER + 2
-    local strip_width = w - margin * 2
-    local button_w = floor((strip_width - gap * (slots - 1)) / slots)
-    if button_w < safeScale(20) and slots > 1 then
-        gap = max(1, floor((strip_width - safeScale(20) * slots) / (slots - 1)))
-        button_w = max(1, floor((strip_width - gap * (slots - 1)) / slots))
-    end
+    -- Tool strip: wenige, grosse Werkzeuge; Formen und Einfuegen als Gruppen -------
+    local group_gap = gap * 3
+    local MAIN = { "pen", "eraser", "lasso", "shapes", "fill", "hand", "insert" }
+    local max_button = safeScale(92)
+    local button_w = min(max_button, floor((w - margin * 2 - gap * 8 - group_gap * 2) / 9))
     local button_h = tool_bar_h - gap
-    for index, tool in ipairs(TOOL_ORDER) do
-        tool_buttons[tool] = add(ToolButton:new{
-            symbol = tool, label = TOOL_LABELS[tool], active = self.tool == tool,
+    local bx0 = margin
+    local last_shape = "rect"
+    local group_buttons = {}
+    local GROUPS = {
+        shapes = { tools = { line = true, rect = true, circle = true, ellipse = true }, label = _("Shapes") },
+        insert = { tools = { image = true, ocr = true }, label = _("Insert"), symbol = "image" },
+    }
+    local function chooseShape()
+        local rows = {}
+        for _i, tool in ipairs({ "line", "rect", "circle", "ellipse" }) do
+            rows[#rows + 1] = { text = TOOL_LABELS[tool], run = function()
+                self:setTool(tool); last_shape = tool; refreshTools(); refreshStatus()
+            end }
+        end
+        showMenu(_("Shapes"), rows)
+    end
+    local function chooseInsert()
+        showMenu(_("Insert"), {
+            { text = _("Image from file or online"), run = function() openImagePicker() end },
+            { text = _("Handwriting to text"), run = function() self:setTool("ocr"); refreshTools(); refreshStatus() end },
+        })
+    end
+    refreshGroups = function()
+        for name, g in pairs(group_buttons) do
+            local on = GROUPS[name].tools[self.tool] == true
+            if on and name == "shapes" then last_shape = self.tool end
+            g.button.symbol = name == "shapes" and last_shape or (on and self.tool or GROUPS[name].symbol)
+            g.button:setActive(on)
+            paintDirect(g.button)
+        end
+    end
+    for index, tool in ipairs(MAIN) do
+        local group = GROUPS[tool]
+        local button = ToolButton:new{
+            symbol = group and (tool == "shapes" and last_shape or group.symbol) or tool,
+            label = group and group.label or TOOL_LABELS[tool],
+            active = group and group.tools[self.tool] == true or self.tool == tool,
             width = button_w, height = button_h,
             callback = function()
-                if tool == "image" then openImagePicker(); return end
+                if tool == "shapes" then
+                    if GROUPS.shapes.tools[self.tool] then chooseShape()
+                    else self:setTool(last_shape); refreshTools(); refreshStatus() end
+                    return
+                elseif tool == "insert" then chooseInsert(); return end
                 local had_selection = self.sel ~= nil
                 self:setTool(tool)
                 refreshTools()
                 refreshStatus()
                 if had_selection and canvas then canvas:refreshFast() end
             end,
-        }, margin + (index - 1) * (button_w + gap), margin)
+        }
+        if group then group_buttons[tool] = { button = button } else tool_buttons[tool] = button end
+        add(button, bx0, margin)
+        bx0 = bx0 + button_w + gap
+        if tool == "hand" or tool == "pen" then add(Divider:new{ width = 2, height = button_h }, bx0 + floor((group_gap - gap) / 2) - 1, margin); bx0 = bx0 + group_gap - gap end
     end
+    local right_x = w - margin - 2 * button_w - gap
     undo_button = add(ToolButton:new{
         symbol = "undo", label = _("Undo"), width = button_w, height = button_h,
         disabled = #self.history == 0,
         callback = function() if self:undo() then afterPixelsChanged() end end,
-    }, margin + #TOOL_ORDER * (button_w + gap), margin)
+    }, right_x, margin)
     redo_button = add(ToolButton:new{
         symbol = "redo", label = _("Redo"), width = button_w, height = button_h,
         disabled = #self.redo_stack == 0,
         callback = function() if self:redo() then afterPixelsChanged() end end,
-    }, margin + (#TOOL_ORDER + 1) * (button_w + gap), margin)
+    }, right_x + button_w + gap, margin)
 
-    -- Options row: quick colors, style dialog, zoom, refresh, layers -----------------
+    -- Options row: Farben, Stil, Groesse, Zoom ----------------------------------------
     local option_y = tool_bar_h + margin
     local swatch_size = option_bar_h - gap
     local x = margin
     local function room() return w - margin - x end
+    local zoom_w = swatch_size * 2 + safeScale(56) + gap * 2
+    local zoom_x = w - margin - zoom_w
 
     local min_style = safeScale(120)
     local swatch_total = #palette * (swatch_size + gap)
@@ -4922,46 +4996,41 @@ function Draw:buildPane(instance, context)
             }, x, option_y)
             x = x + swatch_size + gap
         end
+        add(Divider:new{ width = 2, height = swatch_size }, x, option_y)
+        x = x + gap * 2
     end
-
-    local zoom_total = swatch_size * 3 + safeScale(52) + gap * 4 + swatch_size + gap
-    local layers_w = safeScale(104)
-    local style_w = clamp(room() - zoom_total - layers_w - gap * 2, min_style, safeScale(260))
-    style_w = min(style_w, room())
+    local function bump(delta)
+        self:setBrushSize(Draw.nextSize(self.brush_size or 1, delta))
+        refreshStyle(); refreshStatus()
+    end
+    local size_room = swatch_size * 2 + gap * 2
+    local style_w = clamp(zoom_x - x - size_room - gap * 2, min_style, safeScale(260))
+    style_w = min(style_w, max(1, zoom_x - x - size_room - gap))
     style_chip = add(Chip:new{
         text = styleText(), color = self.color, width = style_w, height = swatch_size,
         callback = openStyleDialog,
     }, x, option_y)
     x = x + style_w + gap
-
-    if room() >= zoom_total then
+    add(ToolButton:new{ symbol = "minus", width = swatch_size, height = swatch_size, callback = function() bump(-1) end }, x, option_y)
+    x = x + swatch_size + gap
+    add(ToolButton:new{ symbol = "plus", width = swatch_size, height = swatch_size, callback = function() bump(1) end }, x, option_y)
+    if zoom_x >= x + swatch_size + gap * 2 then
+        local zx = zoom_x
         add(ToolButton:new{
             symbol = "minus", width = swatch_size, height = swatch_size,
             callback = function() if canvas then canvas:zoomBy(1 / 1.4) end end,
-        }, x, option_y)
-        x = x + swatch_size + gap
+        }, zx, option_y)
+        zx = zx + swatch_size + gap
         zoom_chip = add(Chip:new{
             text = string.format("%d%%", floor((self.zoom or 1) * 100 + 0.5)),
-            width = safeScale(52), height = swatch_size,
+            width = safeScale(56), height = swatch_size,
             callback = function() if canvas then canvas:resetView() end end,
-        }, x, option_y)
-        x = x + safeScale(52) + gap
+        }, zx, option_y)
+        zx = zx + safeScale(56) + gap
         add(ToolButton:new{
             symbol = "plus", width = swatch_size, height = swatch_size,
             callback = function() if canvas then canvas:zoomBy(1.4) end end,
-        }, x, option_y)
-        x = x + swatch_size + gap
-        add(ToolButton:new{
-            symbol = "refresh", width = swatch_size, height = swatch_size,
-            callback = function() if canvas then canvas:fullRefresh() end end,
-        }, x, option_y)
-        x = x + swatch_size + gap
-    end
-    if room() >= safeScale(74) then
-        add(Chip:new{
-            text = string.format(_("Layer %d/%d"), self.active or 1, #self.layers),
-            symbol = "layers", width = room(), height = swatch_size, callback = openLayers,
-        }, x, option_y)
+        }, zx, option_y)
     end
 
     -- Canvas ---------------------------------------------------------------------
@@ -4990,7 +5059,7 @@ function Draw:buildPane(instance, context)
     addChip("save", _("Save"), doSave)
     addChip("open", _("Open"), doOpen)
     add(ToolButton:new{
-        symbol = "paper", label = _("Page"), width = toggle_w, height = action_h, callback = openPaperDialog,
+        symbol = "layers", label = _("Layers"), width = toggle_w, height = action_h, callback = openLayers,
     }, bx, action_y)
     bx = bx + toggle_w + gap
     finger_button = add(ToolButton:new{

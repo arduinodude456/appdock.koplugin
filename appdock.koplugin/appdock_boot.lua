@@ -41,7 +41,7 @@ function BootScreen:rebuild()
     local children = { DAppLogo:new{ kind = "appdock", size = logo_size, ink = brandInk() } }
     if self.stage >= 2 then
         children[#children + 1] = VerticalSpan:new{ width = scale(15) }
-        children[#children + 1] = TextWidget:new{ text = "AppDock", face = Font:getFace("cfont", scale(27)), fgcolor = Blitbuffer.COLOR_BLACK, bold = true }
+        children[#children + 1] = TextWidget:new{ text = "DockLauncher", face = Font:getFace("cfont", scale(27)), fgcolor = Blitbuffer.COLOR_BLACK, bold = true }
         children[#children + 1] = VerticalSpan:new{ width = scale(5) }
         children[#children + 1] = TextWidget:new{ text = _("by @arduinodude456 & Quin Easwar"), face = Font:getFace("smallinfofont", scale(12)), fgcolor = Blitbuffer.COLOR_DARK_GRAY }
     end
@@ -107,8 +107,20 @@ function BootScreen:onCloseWidget()
     if self._preload_tick then UIManager:unschedule(self._preload_tick) end
 end
 
-function Boot.show(on_finish, preload)
-    UIManager:show(BootScreen:new{ on_finish = on_finish, preload = preload })
+function Boot.show(on_finish, preload, ffmpeg_path)
+    local function classic()
+        UIManager:show(BootScreen:new{ on_finish = on_finish, preload = preload })
+    end
+    -- The bundled boot animation (converted once on the first start) replaces
+    -- the two static frames. Any problem falls back to the classic screen.
+    local ok, Anim = pcall(require, "appdock_bootanim")
+    if ok and type(Anim) == "table" and Anim.run then
+        local started, handled = pcall(Anim.run, {
+            on_finish = on_finish, preload = preload, ffmpeg_path = ffmpeg_path, fallback = classic,
+        })
+        if started and handled then return end
+    end
+    classic()
 end
 
 Boot._test = { BootScreen = BootScreen, brandInk = brandInk }

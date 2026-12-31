@@ -6,6 +6,8 @@ ordinary image files explicitly selected by the user.
 local ImageWidget = require("ui/widget/imagewidget")
 
 local Wallpaper = {}
+local Blitbuffer = require("ffi/blitbuffer")
+local Widget = require("ui/widget/widget")
 
 local ALLOWED_SUFFIXES = { png = true, jpg = true, jpeg = true, gif = true, webp = true, svg = true }
 
@@ -153,7 +155,7 @@ function Wallpaper.isUsableImage(path)
     return true
 end
 
-function Wallpaper.build(appdock, width, height)
+function Wallpaper._build(appdock, width, height)
     local active_design = appdock and appdock.getActiveDesign and appdock:getActiveDesign() or nil
     if active_design and type(active_design.wallpaper_file) == "string" and active_design.wallpaper_file ~= "" then
         local keep_original = appdock.settings.beta and appdock.settings.beta.keep_wallpaper_original_in_night == true
@@ -177,7 +179,106 @@ function Wallpaper.build(appdock, width, height)
             if theme_wallpaper then return theme_wallpaper end
         end
     end
+    local rotating = Wallpaper.rotationPath(appdock.settings)
+    if rotating then
+        local image = Wallpaper.buildPath(rotating, width, height, keep_original)
+        if image then return image end
+    end
     return Wallpaper.buildPath(settings.path, width, height, keep_original)
+end
+
+-- Opacity (settings.wallpaper.opacity, 10-100) ---------------------------------
+function Wallpaper.opacity(appdock)
+    local w = appdock and appdock.settings and appdock.settings.wallpaper or {}
+    local v = tonumber(w.opacity)
+    if v == nil and w.source == "appdock_default" then
+        -- No opacity chosen yet: the theme's own wallpaper may bring one
+        -- (Cinnamon shows its cinnamon rolls at 50 %).
+        local ok, Theme = pcall(require, "appdock_theme")
+        local themed = ok and Theme and Theme.getThemeWallpaperOpacity and Theme.getThemeWallpaperOpacity(appdock) or nil
+        if themed then v = themed end
+    end
+    v = math.floor(v or 100)
+    return math.max(10, math.min(100, v))
+end
+
+local Faded = Widget:extend{ name = "FadedWallpaper" }
+function Faded:getSize() return self.image:getSize() end
+function Faded:paintTo(bb, x, y)
+    self.image:paintTo(bb, x, y)
+    local size = self.image:getSize()
+    local a = 1 - self.opacity / 100
+    if a <= 0 then return end
+    pcall(function()
+        if self.color and bb.blendRectRGB32 then
+            bb:blendRectRGB32(x, y, size.w, size.h, Blitbuffer.ColorRGB32(self.r, self.g, self.b, math.floor(a * 255 + .5)))
+        elseif self.night then
+            bb:darkenRect(x, y, size.w, size.h, a)
+        else
+            bb:lightenRect(x, y, size.w, size.h, a)
+        end
+    end)
+end
+function Faded:free() if self.image and self.image.free then self.image:free() end end
+function Faded:onCloseWidget() self:free() end
+
+local function withOpacity(appdock, image)
+    local opacity = Wallpaper.opacity(appdock)
+    if not image or opacity >= 100 then return image end
+    local r, g, b, color, night = 255, 255, 255, false, false
+    pcall(function()
+        local Theme = require("appdock_theme")
+        local InkUI = require("appdock_inkui")
+        local pal = InkUI.palette(Theme, appdock)
+        night = pal.night == true
+        local Device = require("device")
+        color = Device.screen:isColorEnabled() == true
+        r, g, b = InkUI.rgb(pal.background)
+    end)
+    return Faded:new{ image = image, opacity = opacity, r = r, g = g, b = b, color = color, night = night }
+end
+
+-- Interval change ---------------------------------------------------------------
+function Wallpaper.listFolder(folder)
+    local files = {}
+    if type(folder) ~= "string" or folder == "" or not lfs_ok or not lfs then return files end
+    local ok, iter, dir = pcall(lfs.dir, folder)
+    if not ok then return files end
+    for name in iter, dir do
+        if name:sub(1, 1) ~= "." then
+            local path = folder:gsub("/$", "") .. "/" .. name
+            if Wallpaper.isValidPath(path) then
+                local attr = lfs.attributes(path)
+                if attr and attr.mode == "file" then files[#files + 1] = path end
+            end
+        end
+    end
+    table.sort(files, function(a, b) return a:lower() < b:lower() end)
+    return files
+end
+
+--- Which picture slot is current (clock based, so it survives restarts).
+function Wallpaper.rotationSlot(settings)
+    local w = settings and settings.wallpaper
+    local r = type(w) == "table" and w.rotate
+    if type(r) ~= "table" or r.enabled ~= true then return nil end
+    local minutes = math.max(1, math.floor(tonumber(r.minutes) or 30))
+    return math.floor(os.time() / (minutes * 60))
+end
+
+function Wallpaper.rotationPath(settings)
+    local slot = Wallpaper.rotationSlot(settings)
+    if not slot then return nil end
+    local files = Wallpaper.listFolder(settings.wallpaper.rotate.folder)
+    if #files == 0 then return nil end
+    return files[slot % #files + 1]
+end
+
+function Wallpaper.build(appdock, width, height)
+    local image = Wallpaper._build(appdock, width, height)
+    if not image then return nil end
+    local ok, faded = pcall(withOpacity, appdock, image)
+    return ok and faded or image
 end
 
 return Wallpaper

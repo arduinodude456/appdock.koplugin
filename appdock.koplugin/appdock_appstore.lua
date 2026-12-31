@@ -142,11 +142,13 @@ local PLAY = {
     green_container = playColor(211, 227, 253, Blitbuffer.COLOR_LIGHT_GRAY),
     on_green_container = playColor(4, 30, 73, Blitbuffer.COLOR_DARK_GRAY),
     icon_tints = {
-        playColor(232, 240, 254, Blitbuffer.COLOR_LIGHT_GRAY),
-        playColor(230, 246, 235, Blitbuffer.COLOR_LIGHT_GRAY),
-        playColor(254, 243, 224, Blitbuffer.COLOR_LIGHT_GRAY),
-        playColor(252, 232, 238, Blitbuffer.COLOR_LIGHT_GRAY),
-        playColor(240, 235, 251, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(26, 115, 232, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(0, 150, 80, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(240, 120, 0, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(225, 45, 100, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(125, 65, 220, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(0, 145, 165, Blitbuffer.COLOR_LIGHT_GRAY),
+        playColor(215, 55, 40, Blitbuffer.COLOR_LIGHT_GRAY),
     },
 }
 
@@ -332,6 +334,62 @@ function PlayGlyph:paintTo(bb, x, y)
     end
 end
 
+-- InkUI motion. Every frame goes through InkUI.animate, which dithers it.
+local InkUI = require("appdock_inkui")
+local Dither = require("appdock_dither")
+local store_appdock
+
+-- Ink ripple under the finger, then the action.
+local function inkTap(widget, ges, action)
+    if not action then return end
+    local d = widget.ges_events and widget.dimen
+    local range = d and select(2, next(widget.ges_events))[1].range
+    if not range then return action() end
+    local r = { x = range.x, y = range.y, w = range.w, h = range.h }
+    local cx = ges and ges.pos and ges.pos.x or r.x + r.w / 2
+    InkUI.animate{
+        appdock = store_appdock, region = r, frames = 4, interval = .015,
+        paint = function(bb, k)
+            widget:paintTo(bb, r.x, r.y)
+            local half = math.floor(r.w * k)
+            local x0 = math.max(r.x, math.floor(cx - half))
+            local x1 = math.min(r.x + r.w, math.floor(cx + half))
+            local inset = math.floor(r.h * .12)
+            bb:darkenRect(x0, r.y + inset, x1 - x0, r.h - 2 * inset, .25)
+        end,
+        done = action,
+    }
+end
+
+-- The new page rises out of white paper in staggered bands.
+local function revealPane(pane, state)
+    local paint = pane.paintTo
+    pane.paintTo = function(this, bb, x, y)
+        paint(this, bb, x, y)
+        if not state.reveal then return end
+        state.reveal = false
+        UIManager:nextTick(function()
+            local d = this.dimen
+            InkUI.animate{
+                appdock = store_appdock, region = { x = x, y = y, w = d.w, h = d.h },
+                frames = 5, interval = .02,
+                paint = function(screen, k)
+                    paint(this, screen, x, y)
+                    local bands = 8
+                    local band = math.ceil(d.h / bands)
+                    for i = 0, bands - 1 do
+                        local veil = 1 - math.max(0, math.min(1, k * 1.8 - i * .8 / bands))
+                        local h = math.min(band, d.h - i * band)
+                        if veil > 0 and h > 0 then screen:lightenRect(x, y + i * band, d.w, h, veil) end
+                    end
+                end,
+                done = function() UIManager:setDirty("all", "ui") end,
+            }
+        end)
+    end
+    return pane
+end
+
 local PlayPill = InputContainer:extend{
     title = nil,
     glyph = nil,
@@ -406,8 +464,8 @@ function PlayPill:paintTo(bb, x, y)
     return InputContainer.paintTo(self, bb, x, y)
 end
 
-function PlayPill:onTapPlayPill()
-    if self.callback then self.callback() end
+function PlayPill:onTapPlayPill(_, ges)
+    inkTap(self, ges, self.callback)
     return true
 end
 
@@ -503,7 +561,7 @@ function PlayRow:init()
             DAppLogo:new{
                 kind = self.logo or "app_store",
                 size = math.max(scale(16), math.floor(icon_size * .62)),
-                ink = PLAY.on_surface,
+                ink = IS_COLOR and PLAY.on_green or PLAY.on_surface,
             },
         },
     }
@@ -531,12 +589,47 @@ function PlayRow:paintTo(bb, x, y)
     return InputContainer.paintTo(self, bb, x, y)
 end
 
-function PlayRow:onTapPlayRow()
-    if self.callback then self.callback() end
+function PlayRow:onTapPlayRow(_, ges)
+    inkTap(self, ges, self.callback)
     return true
 end
 
 -- Play-style hero banner: big rounded block, badge top-left, title bottom-left.
+-- Two-colour gradients for the hero cards: from left/top to right/bottom.
+local BANNERS = {
+    { 20, 70, 220, 0, 185, 230 },
+    { 110, 30, 190, 240, 50, 130 },
+    { 0, 125, 90, 130, 200, 40 },
+}
+
+local function paintColorBanner(bb, x, y, w, h, radius, c)
+    local function mix(k, lift)
+        k = math.max(0, math.min(1, k))
+        local function part(i) local v = c[i] + (c[i + 3] - c[i]) * k; return math.floor(v + (255 - v) * lift) end
+        return Blitbuffer.ColorRGB32(part(1), part(2), part(3), 0xFF)
+    end
+    local function inset(d)
+        if d >= radius then return 0 end
+        return math.ceil(radius - math.sqrt(radius * radius - (radius - d) ^ 2))
+    end
+    local step = math.max(2, scale(3))
+    for dx = 0, w - 1, step do
+        local sw = math.min(step, w - dx)
+        local cut = inset(math.max(0, math.min(dx, w - dx - sw)))
+        bb:paintRectRGB32(x + dx, y + cut, sw, h - 2 * cut, mix(dx / w, 0))
+    end
+    -- Big soft bubbles, clipped to the card.
+    for _, b in ipairs({ { .80, .10, .62, .22 }, { .62, 1.05, .45, .14 }, { .95, .85, .28, .30 } }) do
+        local cx, cy, r = math.floor(w * b[1]), math.floor(h * b[2]), math.floor(h * b[3])
+        for row = math.max(0, cy - r), math.min(h - 1, cy + r), 2 do
+            local half = math.floor(math.sqrt(math.max(0, r * r - (row - cy) ^ 2)))
+            local cut = inset(math.min(row, h - 1 - row))
+            local x0, x1 = math.max(cut, cx - half), math.min(w - cut, cx + half)
+            if x1 > x0 then bb:paintRectRGB32(x + x0, y + row, x1 - x0, math.min(2, h - row), mix((x0 + x1) / 2 / w, b[4])) end
+        end
+    end
+end
+
 local PlayBanner = InputContainer:extend{
     entry = nil,
     logo = nil,
@@ -609,26 +702,35 @@ function PlayBanner:init()
             x = pad, y = math.floor(pad * .75),
         })
     end
-    self[1] = FrameContainer:new{
+    self.backdrop = FrameContainer:new{
         width = self.width, height = self.height, padding = 0, bordersize = 0,
         radius = scale(18),
         background = self.background or PLAY.green,
-        Layout.FixedStack:new{
-            width = self.width, height = self.height,
-            entries = entries,
-        },
+        emptySizedWidget(self.width, self.height),
     }
+    self.orbit = { x = self.width - pad - math.floor(logo_size / 2), y = math.floor(self.height / 2), r = math.floor(logo_size * .64) }
+    self[1] = Layout.FixedStack:new{ width = self.width, height = self.height, entries = entries }
     self.ges_events = { TapPlayBanner = { GestureRange:new{ ges = "tap", range = self.dimen } } }
 end
 
 function PlayBanner:paintTo(bb, x, y)
     local range = self.ges_events.TapPlayBanner[1].range
     range.x, range.y, range.w, range.h = x, y, self.dimen.w, self.dimen.h
+    self.backdrop:paintTo(bb, x, y)
+    local w, h = self.width, self.height
+    if IS_COLOR and self.colors then
+        paintColorBanner(bb, x, y, w, h, scale(18), self.colors)
+    end
+    local o = self.orbit
+    local limit = math.floor(h / 2) - scale(4)
+    fillRing(bb, x + o.x, y + o.y, math.min(o.r, limit), scale(2), PLAY.on_green)
+    fillRing(bb, x + o.x, y + o.y, limit, scale(1), PLAY.on_green)
+    pcall(Dither.apply, bb, { x = x, y = y, w = w, h = h })
     return InputContainer.paintTo(self, bb, x, y)
 end
 
-function PlayBanner:onTapPlayBanner()
-    if self.callback then self.callback() end
+function PlayBanner:onTapPlayBanner(_, ges)
+    inkTap(self, ges, self.callback)
     return true
 end
 
@@ -774,7 +876,18 @@ function PlayNavTab:onTapPlayNavTab()
     return true
 end
 
+local fetchTextBlocking
 fetchText = function(url, limit)
+    local Async = require("appdock_async")
+    if Async.active() then
+        local completed, text, err = Async.await(function() return fetchTextBlocking(url, limit) end, { timeout = 60 })
+        if not completed then return nil, _("Network request failed.") end
+        return text, err
+    end
+    return fetchTextBlocking(url, limit)
+end
+
+fetchTextBlocking = function(url, limit)
     local socket_url = require("socket.url")
     local socket = require("socket")
     local socketutil = require("socketutil")
@@ -929,8 +1042,12 @@ end
 
 function AppStore:refresh(instance, context)
     local state = self:_ensureState(instance)
+    local loading = InfoMessage:new{ text = _("Loading catalog…") }
+    UIManager:show(loading)
+    UIManager:forceRePaint()
     local manifest, err = fetchText(MANIFEST_URL, MAX_MANIFEST_BYTES)
     local games_manifest, games_err = fetchText(GAMES_MANIFEST_URL, MAX_MANIFEST_BYTES)
+    UIManager:close(loading)
     state.entries = manifest and games_manifest and AppStore.parseManifest(manifest) or nil
     if state.entries and games_manifest then
         local game_entries = AppStore.parseManifest(games_manifest, "game")
@@ -1210,6 +1327,29 @@ function AppStore:install(instance, context, entry, is_update)
         UIManager:show(InfoMessage:new{ text = _("The downloaded DApp has invalid Lua syntax.\n\n") .. tostring(syntax_err) })
         return
     end
+    -- DGuard gate: the source is analysed (never executed) before anything is
+    -- written or loaded. Apps that reach into sensitive areas need a confirmation.
+    local guard_ok, DGuard = pcall(require, "appdock_dguard")
+    if not guard_ok or type(DGuard) ~= "table" or type(DGuard.confirmInstall) ~= "function" then
+        UIManager:show(InfoMessage:new{ text = _("DGuard is unavailable, so nothing was installed. Reinstall AppDock to restore it.") })
+        return
+    end
+    DGuard.confirmInstall{
+        appdock = context.appdock or (context.manager and context.manager.appdock),
+        source = source,
+        entry = entry,
+        is_widget = is_widget,
+        is_update = is_update,
+        on_allow = function() self:_installVerified(instance, context, entry, is_update, source, DGuard) end,
+        on_deny = function(message)
+            if message then UIManager:show(InfoMessage:new{ text = tostring(message) }) end
+        end,
+    }
+end
+
+-- Second half of install(): runs only after DGuard allowed the source.
+function AppStore:_installVerified(instance, context, entry, is_update, source, DGuard)
+    local is_widget = entry.kind == "widget"
     local filename = entry.path:gsub("[^%w%._%-]", "_")
     local target = self:_storeDirectory() .. "/" .. filename
     local temporary = target .. ".tmp"
@@ -1298,6 +1438,10 @@ function AppStore:install(instance, context, entry, is_update)
         return
     end
     os.remove(backup)
+    -- DGuard remembers what was checked, so later scans notice tampering.
+    if type(DGuard) == "table" and DGuard.afterInstall then
+        pcall(DGuard.afterInstall, context.appdock or context.manager.appdock, definition.id)
+    end
     -- Focus mode (Features) needs to tell Store games from ordinary DApps.
     if entry.kind == "game" and not is_widget then
         local installed = context.manager.appdock.settings.store and context.manager.appdock.settings.store.installed
@@ -1419,6 +1563,168 @@ function AppStore:_findDetailImage(entry)
     return nil
 end
 
+-- Store page texts and screenshots live next to the app file in the repository:
+--   tools/notes.lua -> tools/notes.txt, tools/notes-1.png ... tools/notes-5.png
+local MAX_SHOTS = 5
+local function detailText(en, de)
+    local settings = store_appdock and store_appdock.settings
+    return settings and settings.language == "de" and de or en
+end
+
+function AppStore:_findMedia(entry)
+    local base = (entry.path:gsub("%.appdock%-design$", ""):gsub("%.lua$", ""))
+    local directory = self:_cacheDirectory()
+    local function cachePath(remote) return directory .. "/" .. (remote:gsub("[^%w%._%-]", "_")) end
+    local media = { shots = {} }
+
+    local remote = base .. ".txt"
+    local body = not entry.offline and fetchText(REPOSITORY .. remote, 16 * 1024)
+    if body and #body > 0 then saveFile(cachePath(remote), body) end
+    local file = io.open(cachePath(remote), "r")
+    if file then media.text = file:read(16 * 1024); file:close() end
+
+    for index = 1, MAX_SHOTS do
+        local found
+        for _, suffix in ipairs({ "png", "jpg" }) do
+            local name = base .. "-" .. index .. "." .. suffix
+            local target = cachePath(name)
+            if not entry.offline and safeDesignImagePath(name) then
+                local image = fetchBinary(REPOSITORY .. name, MAX_WALLPAPER_BYTES)
+                if image and #image > 0 then saveFile(target, image) end
+            end
+            if lfs.attributes(target, "mode") == "file" and Wallpaper.isUsableImage(target) then found = target; break end
+        end
+        if not found then break end -- numbering has no gaps
+        media.shots[#media.shots + 1] = found
+    end
+    return media
+end
+
+local ShotTile = InputContainer:extend{ file = nil, width = nil, height = nil }
+
+function ShotTile:init()
+    self.dimen = Geom:new{ w = self.width, h = self.height }
+    local border = scale(1)
+    local ok, image = pcall(function()
+        return require("ui/widget/imagewidget"):new{
+            file = self.file, width = self.width - 2 * border, height = self.height - 2 * border, scale_factor = 0,
+        }
+    end)
+    self[1] = FrameContainer:new{
+        width = self.width, height = self.height, padding = 0, bordersize = border,
+        CenterContainer:new{
+            dimen = Geom:new{ w = self.width - 2 * border, h = self.height - 2 * border },
+            ok and image or emptySizedWidget(1, 1),
+        },
+    }
+    self.ges_events = { TapShot = { GestureRange:new{ ges = "tap", range = function() return self.dimen end } } }
+end
+
+function ShotTile:onTapShot()
+    local ok, Viewer = pcall(require, "ui/widget/imageviewer")
+    if ok then UIManager:show(Viewer:new{ file = self.file, fullscreen = true, with_title_bar = false }) end
+    return true
+end
+
+-- Rebuild the page without jumping back to the top.
+function AppStore:_rebuildDetail(instance, context)
+    local state = self:_ensureState(instance)
+    local scroller = state.scroller
+    if scroller and scroller.getScrolledOffset then state.offset = scroller:getScrolledOffset() end
+    context.requestRebuild("ui")
+end
+
+-- "About this app", screenshots and features, like on Google Play.
+function AppStore:_appendStorePage(content, instance, context, entry, definition, margin, width, y)
+    local state = self:_ensureState(instance)
+    local media = state.media and state.media[entry.path] or { shots = {} }
+    local TextBoxWidget = require("ui/widget/textboxwidget")
+    local function place(widget, x, at)
+        widget.overlap_offset = { x, at }
+        table.insert(content, widget)
+    end
+    local function heading(text)
+        y = y + scale(14)
+        local widget = TextWidget:new{ text = text, face = Font:getFace("cfont", scale(17)), bold = true,
+            fgcolor = PLAY.on_surface, max_width = width, padding = 0 }
+        place(widget, margin, y)
+        y = y + widget:getSize().h + scale(8)
+    end
+    local function paragraph(text)
+        local widget = TextBoxWidget:new{ text = text, face = Font:getFace("smallinfofont", scale(13)),
+            width = width, fgcolor = PLAY.on_surface }
+        place(widget, margin, y)
+        y = y + widget:getSize().h + scale(6)
+    end
+    local function pill(title, x, w, callback)
+        place(PlayPill:new{ title = title, width = w, height = scale(34),
+            background = PLAY.surface, foreground = PLAY.green, callback = callback }, x, y)
+    end
+
+    heading(detailText("Screenshots", "Screenshots"))
+    local shots = media.shots
+    if #shots == 0 then
+        paragraph(detailText("No screenshots yet.", "Noch keine Screenshots."))
+    else
+        local per, gap = 2, scale(10)
+        local first = math.max(1, math.min(state.shot or 1, #shots))
+        local w = math.floor((width - (per - 1) * gap) / per)
+        local h = math.floor(w * 4 / 3)
+        for slot = 0, per - 1 do
+            local file = shots[first + slot]
+            if file then place(ShotTile:new{ file = file, width = w, height = h }, margin + slot * (w + gap), y) end
+        end
+        y = y + h + scale(8)
+        if #shots > per then
+            local function go(step)
+                return function()
+                    state.shot = math.max(1, math.min(#shots - per + 1, first + step))
+                    self:_rebuildDetail(instance, context)
+                end
+            end
+            pill("‹", margin, scale(60), go(-per))
+            pill("›", margin + width - scale(60), scale(60), go(per))
+            y = y + scale(42)
+        end
+    end
+
+    local about, features = {}, {}
+    for line in (tostring(media.text or "") .. "\n"):gmatch("(.-)\r?\n") do
+        local feature = line:match("^%s*[%-%*]%s+(.+)$") or line:match("^%s*•%s*(.+)$")
+        if feature then features[#features + 1] = "• " .. feature else about[#about + 1] = line end
+    end
+    local text = table.concat(about, "\n"):match("^%s*(.-)%s*$")
+    if text == "" then
+        text = definition and definition.subtitle
+            or detailText("There is no description for this app yet.", "Für diese App gibt es noch keine Beschreibung.")
+    end
+    heading(detailText("About this app", "Über diese App"))
+    local long = #text > 320
+    if long and not state.expanded then
+        -- cut at a space so no UTF-8 character is split
+        paragraph((text:sub(1, 320):match("^(.*)%s") or text:sub(1, 300)) .. " …")
+    else
+        paragraph(text)
+    end
+    if long then
+        pill(state.expanded and detailText("Show less", "Weniger") or detailText("Read more", "Mehr lesen"),
+            margin, scale(130), function()
+                state.expanded = not state.expanded
+                self:_rebuildDetail(instance, context)
+            end)
+        y = y + scale(42)
+    end
+    if #features > 0 then
+        heading(detailText("Features", "Funktionen"))
+        for _, feature in ipairs(features) do paragraph(feature) end
+    end
+    heading(detailText("App info", "App-Infos"))
+    paragraph(detailText("Version: ", "Version: ") .. tostring(entry.version or "–") .. "\n"
+        .. detailText("Type: ", "Typ: ") .. kindLabel(entry.kind) .. "\n"
+        .. detailText("File: ", "Datei: ") .. entry.path)
+    return y + scale(20)
+end
+
 function AppStore:openDetail(instance, context, entry)
     local state = self:_ensureState(instance)
     state.images = state.images or {}
@@ -1426,13 +1732,21 @@ function AppStore:openDetail(instance, context, entry)
         local ok, found = pcall(self._findDetailImage, self, entry)
         state.images[entry.path] = ok and found or false
     end
+    state.media = state.media or {}
+    if state.media[entry.path] == nil then
+        local ok, media = pcall(self._findMedia, self, entry)
+        state.media[entry.path] = ok and media or { shots = {} }
+    end
     state.detail = entry
+    state.offset, state.scroller, state.shot, state.expanded = nil, nil, 1, false
+    self:_ensureState(instance).reveal = true
     context.requestRebuild("ui")
 end
 
 function AppStore:closeDetail(instance, context)
     local state = self:_ensureState(instance)
     state.detail = nil
+    self:_ensureState(instance).reveal = true
     context.requestRebuild("ui")
 end
 
@@ -1462,6 +1776,7 @@ function AppStore:_appendNav(content, state, context, width, height, nav_height)
             show_pill = true,
             width = tab_width, height = nav_height,
             callback = function()
+                state.reveal = state.category ~= tab.id or state.detail ~= nil
                 state.category = tab.id
                 state.detail = nil
                 context.requestRebuild("ui")
@@ -1481,6 +1796,8 @@ function AppStore:buildDetail(instance, context)
     local nav_height = scale(62)
     local entry_state, definition = self:_entryState(context, entry)
     local logo = definition and definition.logo or entry.logo or "app_store"
+    local full_width = width
+    width = width - ScrollableContainer:getScrollbarWidth() -- the page scrolls
     local content = OverlapGroup:new{
         dimen = Geom:new{ w = width, h = height },
         allow_mirroring = false,
@@ -1613,29 +1930,13 @@ function AppStore:buildDetail(instance, context)
     end
     y = y + action_height + scale(14)
 
-    local info_size = scale(11)
-    for _, line in ipairs({
-        entry.path,
-        _("Installations, updates, and removals always require an explicit confirmation."),
-    }) do
-        local info_widget = TextWidget:new{
-            text = Theme.fitLabel(line, text_width, info_size, 0),
-            face = Font:getFace("smallinfofont", info_size),
-            fgcolor = PLAY.on_variant,
-            max_width = text_width,
-            padding = 0,
-        }
-        info_widget.overlap_offset = { margin, y }
-        table.insert(content, info_widget)
-        y = y + info_widget:getSize().h + scale(4)
-    end
-
+    local header_end = y
     -- Art layer goes right above the white page background (index 2), under
     -- all text. No image, or any failure while building it: tinted banner with
     -- the app logo instead.
     local art
     if image_path then
-        local hero_height = math.max(banner_height, math.min(height - nav_height, y + scale(24)))
+        local hero_height = math.max(banner_height, math.min(height - nav_height, header_end + scale(8)))
         local hero_bb = buildHeroImage(image_path, width, hero_height)
         if hero_bb then
             art = PlayHeroImage:new{ image = hero_bb, width = width, height = hero_height, overlap_offset = { 0, 0 } }
@@ -1655,16 +1956,144 @@ function AppStore:buildDetail(instance, context)
     end
     table.insert(content, 2, art)
 
-    table.insert(content, back_pill)
-    self:_appendNav(content, state, context, width, height, nav_height)
-    return WidgetContainer:new{
-        dimen = Geom:new{ w = width, h = height },
+    y = self:_appendStorePage(content, instance, context, entry, definition, margin, text_width, header_end)
+    local view_height = height - nav_height
+    local page_height = math.max(view_height, y)
+    content.dimen.h = page_height
+    content[1] = FrameContainer:new{
+        width = width, height = page_height, padding = 0, bordersize = 0,
+        background = PLAY.background,
+        emptySizedWidget(width, page_height),
+    }
+    local scroller = ScrollableContainer:new{
+        dimen = Geom:new{ w = full_width, h = view_height },
+        show_parent = context.host,
         content,
+        overlap_offset = { 0, 0 },
+    }
+    if state.offset then pcall(scroller.setScrolledOffset, scroller, state.offset) end
+    state.scroller = scroller
+
+    local page = OverlapGroup:new{
+        dimen = Geom:new{ w = full_width, h = height },
+        allow_mirroring = false,
+        scroller,
+        back_pill,
+    }
+    self:_appendNav(page, state, context, full_width, height, nav_height)
+    return WidgetContainer:new{
+        dimen = Geom:new{ w = full_width, h = height },
+        page,
+    }
+end
+
+-- Store start page: feature card, "Suggested", two trend cards, then the rest.
+-- All artwork is generated here; no third-party images or logos.
+function AppStore:_buildHome(instance, context, entries, width, top, height)
+    local margin, gap = scale(12), scale(10)
+    local inner = width - 2 * margin - ScrollableContainer:getScrollbarWidth()
+    local columns = inner >= scale(400) and 2 or 1
+    local cell = math.floor((inner - (columns - 1) * gap) / columns)
+    local items, y, index = {}, 0, 1
+    local button_w = math.max(scale(84), textWidth(_("Install"), "smallinfofont", scale(14), true) + scale(30))
+
+    local function add(widget, x, at)
+        widget.overlap_offset = { x, at }
+        table.insert(items, widget)
+    end
+    local function row(entry, i, x, at, w, with_button)
+        local state, definition = self:_entryState(context, entry)
+        local function open() self:openDetail(instance, context, entry) end
+        add(PlayRow:new{
+            entry = entry, state = state,
+            logo = definition and definition.logo or entry.logo or "app_store",
+            tint = PLAY.icon_tints[(i - 1) % #PLAY.icon_tints + 1],
+            width = w, height = scale(72), reserve_right = with_button and button_w + scale(6) or 0,
+            background = PLAY.background, callback = open,
+        }, x, at)
+        if with_button then
+            add(PlayPill:new{
+                title = state == "installed" and (entry.kind == "design" and _("Use") or _("Open"))
+                    or state == "update" and _("Update") or _("Install"),
+                width = button_w, height = scale(34),
+                background = PLAY.green, foreground = PLAY.on_green,
+                callback = function() self:confirmInstall(instance, context, entry) end,
+            }, x + w - button_w, at + scale(19))
+        end
+    end
+    local function banner(entry, i, x, at, w, h, badge)
+        local _state, definition = self:_entryState(context, entry)
+        add(PlayBanner:new{
+            entry = entry, logo = definition and definition.logo or entry.logo or "app_store",
+            badge = badge, width = w, height = h,
+            background = PLAY.green, foreground = PLAY.on_green,
+            colors = BANNERS[(i - 1) % #BANNERS + 1],
+            callback = function() self:openDetail(instance, context, entry) end,
+        }, x, at)
+    end
+    local function heading(text)
+        add(TextWidget:new{ text = text, face = Font:getFace("cfont", scale(17)), fgcolor = PLAY.on_surface,
+            bold = true, max_width = inner, padding = 0 }, 0, y)
+        y = y + scale(32)
+    end
+    local function grid(count)
+        local placed = 0
+        while index <= #entries and placed < count do
+            row(entries[index], index, (placed % columns) * (cell + gap), y + math.floor(placed / columns) * scale(78), cell)
+            index, placed = index + 1, placed + 1
+        end
+        y = y + math.ceil(placed / columns) * scale(78) + gap
+    end
+
+    -- Feature card: a pending update first, otherwise the first entry.
+    local feature = entries[1]
+    for _i, entry in ipairs(entries) do
+        if self:_entryState(context, entry) == "update" then feature = entry break end
+    end
+    local hero_h = math.min(scale(210), math.floor(height * .42))
+    banner(feature, 1, 0, y, inner, hero_h,
+        self:_entryState(context, feature) == "update" and _("Update available") or _("Recommended"))
+    y = y + hero_h + scale(4)
+    row(feature, 1, 0, y, inner, true)
+    y = y + scale(72) + gap
+
+    heading(_("Suggested for you"))
+    grid(3 * columns)
+
+    if index <= #entries then
+        heading(_("New and trending"))
+        local placed = 0
+        while index <= #entries and placed < columns do
+            local x = placed * (cell + gap)
+            banner(entries[index], index + 1, x, y, cell, scale(130))
+            row(entries[index], index, x, y + scale(134), cell, true)
+            index, placed = index + 1, placed + 1
+        end
+        y = y + scale(134) + scale(72) + gap
+    end
+
+    if index <= #entries then
+        heading(_("More apps"))
+        grid(#entries)
+    end
+
+    local content_w = width - 2 * margin - ScrollableContainer:getScrollbarWidth()
+    return ScrollableContainer:new{
+        dimen = Geom:new{ w = content_w + ScrollableContainer:getScrollbarWidth(), h = height },
+        show_parent = context.host,
+        OverlapGroup:new{
+            dimen = Geom:new{ w = content_w, h = math.max(height, y) },
+            allow_mirroring = false,
+            unpack(items),
+        },
+        overlap_offset = { margin, top },
     }
 end
 
 function AppStore:buildPane(instance, context)
     local state = self:_ensureState(instance)
+    store_appdock = context.appdock
+    if state.reveal == nil then state.reveal = true end
     -- Sleepscreens have a separate data source and local-draft lifecycle.  The
     -- catalog owns its pane, while this explicit UI table lets it retain the
     -- existing Store bottom-navigation look without depending on private globals.
@@ -1685,7 +2114,7 @@ function AppStore:buildPane(instance, context)
     end
     if state.detail then
         local ok, pane = pcall(self.buildDetail, self, instance, context)
-        if ok and pane then return pane end
+        if ok and pane then return revealPane(pane, state) end
         -- A broken detail page must never lock the store: fall back to the list.
         state.detail = nil
     end
@@ -1802,7 +2231,9 @@ function AppStore:buildPane(instance, context)
         visible_entries = filtered
     end
 
-    if (catalog_ready or offline_mode) and #visible_entries > 0 then
+    if catalog_ready and not offline_mode and query == "" and #visible_entries > 0 then
+        table.insert(content, self:_buildHome(instance, context, visible_entries, width, body_y, list_bottom - body_y))
+    elseif (catalog_ready or offline_mode) and #visible_entries > 0 then
         -- Hero: first pending update, otherwise the first catalog entry. Hidden
         -- while searching (Play shows plain results then) and on short screens.
         -- Tablet-style layout: as many columns as fit (1-3), like the Play
@@ -1853,6 +2284,7 @@ function AppStore:buildPane(instance, context)
                     width = cell_width, height = banner_height,
                     background = hero_backgrounds[(hero_index - 1) % #hero_backgrounds + 1],
                     foreground = PLAY.on_green,
+                    colors = BANNERS[(hero_index - 1) % #BANNERS + 1],
                     callback = open_hero,
                     overlap_offset = { hero_x, body_y },
                 })
@@ -2055,10 +2487,19 @@ function AppStore:buildPane(instance, context)
     -- Play bottom navigation, used as the category selector.
     self:_appendNav(content, state, context, width, height, nav_height)
 
-    return WidgetContainer:new{
+    return revealPane(WidgetContainer:new{
         dimen = Geom:new{ w = width, h = height },
         content,
-    }
+    }, state)
+end
+
+-- Network work runs in a subprocess (appdock_async) so taps and repaints keep
+-- working while a slow Wi-Fi connection downloads; callers do not use return values.
+do
+    local Async = require("appdock_async")
+    AppStore.refresh = Async.coroutinize(AppStore.refresh, "appstore.refresh")
+    AppStore.install = Async.coroutinize(AppStore.install, "appstore.install")
+    AppStore.installDesign = Async.coroutinize(AppStore.installDesign, "appstore.installDesign")
 end
 
 return AppStore

@@ -28,8 +28,12 @@ Two dithering paths supply frames to the BWR2 writer:
 * `Encoder:pack` dithers grey frames inside AppDock with the same 8x8 ordered
   matrix `make.py` uses, so users can choose output that matches the Snake
   player.
-* `Encoder:packPreDithered` accepts frames ffmpeg already reduced to 1 bit; this
-  is the default monochrome conversion path because it is substantially faster.
+* `Encoder:packPreDithered` accepts frames that are already 1 bit. The video
+  converter no longer uses it: many ffmpeg builds (the ones available for
+  e-readers) have no usable `monow` output, so ffmpeg only decodes and scales to
+  grey and AppDock always performs the 1-bit conversion itself.
+* Tone curves ("contrast", "bright") are folded into the dither lookup tables,
+  so they cost nothing per pixel.
 * `ColorEncoder:pack` maps RGB frames to the five-color palette with precomputed
   8x8 ordered patterns that can combine multiple palette entries per image area.
 --]]--
@@ -86,35 +90,64 @@ local BAYER_8 = {
     { 2, 50, 14, 62, 1, 49, 13, 61 },
     { 34, 18, 46, 30, 33, 17, 45, 29 },
     { 10, 58, 6, 54, 9, 57, 5, 53 },
-    { 42, 26, 38, 22, 41, 25, 45, 21 },
+    { 42, 26, 38, 22, 41, 25, 37, 21 },
 }
+
+-- Tone curves are applied to the grey value before the threshold comparison.
+-- They are baked into the lookup tables below, so every tone costs the same.
+-- "normal" keeps the Snake-compatible output; "contrast" steepens the mid
+-- tones, which keeps faces and text readable at 1 bit; "bright" lifts shadows
+-- because dark scenes otherwise collapse into solid black on a reflective panel.
+local TONE_CURVES = {
+    normal = function(value) return value end,
+    contrast = function(value)
+        local v = (value / 255 - 0.5) * 1.35 + 0.5
+        return math.max(0, math.min(255, v * 255))
+    end,
+    bright = function(value)
+        return 255 * (value / 255) ^ 0.7
+    end,
+}
+BWR.TONES = { "normal", "contrast", "bright" }
 
 -- DITHER_LUTS[row_phase][column_phase][grey] is either zero or the single bit
 -- that column_phase owns inside its output byte. One byte of output therefore
 -- costs eight table lookups and one OR, which LuaJIT compiles to tight code.
-local DITHER_LUTS = {}
-for row_phase = 0, 7 do
-    local row = {}
-    for column_phase = 0, 7 do
-        local threshold = BAYER_8[row_phase + 1][column_phase + 1] * 4 + 2
-        local pixel_bit = 128
-        for _ = 1, column_phase do pixel_bit = pixel_bit / 2 end
-        local table_for_phase = ffi.new("uint8_t[256]")
-        for grey = 0, 255 do
-            table_for_phase[grey] = grey > threshold and pixel_bit or 0
+local DITHER_LUT_SETS = {}
+
+local function ditherLuts(tone)
+    if not TONE_CURVES[tone] then tone = "normal" end
+    if DITHER_LUT_SETS[tone] then return DITHER_LUT_SETS[tone] end
+    local curve = TONE_CURVES[tone]
+    local mapped = {}
+    for grey = 0, 255 do mapped[grey] = curve(grey) end
+    local set = {}
+    for row_phase = 0, 7 do
+        local row = {}
+        for column_phase = 0, 7 do
+            local threshold = BAYER_8[row_phase + 1][column_phase + 1] * 4 + 2
+            local pixel_bit = 128
+            for _ = 1, column_phase do pixel_bit = pixel_bit / 2 end
+            local table_for_phase = ffi.new("uint8_t[256]")
+            for grey = 0, 255 do
+                table_for_phase[grey] = mapped[grey] > threshold and pixel_bit or 0
+            end
+            row[column_phase] = table_for_phase
         end
-        row[column_phase] = table_for_phase
+        set[row_phase] = row
     end
-    DITHER_LUTS[row_phase] = row
+    DITHER_LUT_SETS[tone] = set
+    return set
 end
 
 local bor = bit.bor
 
-local function dither_frame(source, target, width, height)
+local function dither_frame(source, target, width, height, luts_by_phase)
+    luts_by_phase = luts_by_phase or ditherLuts("normal")
     local row_bytes = width / 8
     local out = 0
     for y = 0, height - 1 do
-        local luts = DITHER_LUTS[y % 8]
+        local luts = luts_by_phase[y % 8]
         local l0, l1, l2, l3 = luts[0], luts[1], luts[2], luts[3]
         local l4, l5, l6, l7 = luts[4], luts[5], luts[6], luts[7]
         local base = y * width
@@ -154,6 +187,7 @@ end
 BWR._test = {
     bayer = BAYER_8,
     ditherFrame = dither_frame,
+    ditherLuts = ditherLuts,
 }
 
 ----------------------------------------------------------------
@@ -733,12 +767,13 @@ Encoder.__index = Encoder
 
 -- Encodes grey frames (one byte per pixel, exactly width * height bytes) into
 -- packed BWR1 frames. Buffers are reused, so a conversion allocates once.
-function BWR.newEncoder(width, height)
+function BWR.newEncoder(width, height, tone)
     local ok, err = BWR.validateGeometry(width, height, 1)
     if not ok then return nil, err end
     return setmetatable({
         width = width,
         height = height,
+        luts = ditherLuts(tone),
         frame_bytes = BWR.frameBytes(width, height),
         source = ffi.new("uint8_t[?]", width * height),
         target = ffi.new("uint8_t[?]", BWR.frameBytes(width, height)),
@@ -750,7 +785,7 @@ function Encoder:pack(grey)
         return nil, _("The grey frame has the wrong size.")
     end
     ffi.copy(self.source, grey, self.width * self.height)
-    dither_frame(self.source, self.target, self.width, self.height)
+    dither_frame(self.source, self.target, self.width, self.height, self.luts)
     return ffi.string(self.target, self.frame_bytes)
 end
 

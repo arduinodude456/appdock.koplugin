@@ -623,7 +623,45 @@ end
 -- The changed text in the top bar is the feedback.
 function Key:onTapKey()
     if self.callback then self.callback(self) end
+    self:_pop()
     return true
+end
+
+-- Press feedback: the key is drawn larger for ~150 ms. It is painted by the
+-- Keyboard on top of its key cache, never into the cache itself.
+local popped_key, unpop, pop_owner
+
+local function popRegion(key)
+    local d, g = key.dimen, scale(5)
+    return Geom:new{ x = d.x - g, y = d.y - g, w = d.w + 2 * g, h = d.h + 2 * g }
+end
+
+local function paintPop(bb, keyboard)
+    local key = popped_key
+    if not key or pop_owner ~= keyboard then return end
+    pcall(function()
+        local d, r, b = key.dimen, popRegion(key), scale(2)
+        local bg = key:_colors()
+        bb:paintRect(r.x, r.y, r.w, r.h, theme.border)
+        bb:paintRect(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b, bg)
+        local ts = key.text_widget:getSize()
+        key.text_widget:paintTo(bb, d.x + math.floor((d.w - ts.w) / 2), d.y + math.floor((d.h - ts.h) / 2))
+        if keyboard._dither then Dither.apply(bb, { x = r.x, y = r.y, w = r.w, h = r.h }) end
+    end)
+end
+
+function Key:_pop()
+    local d, keyboard = self.dimen, self.keyboard
+    if not keyboard or not d or not d.x or d.w <= 0 then return end
+    if unpop then UIManager:unschedule(unpop); unpop() end
+    local region = popRegion(self)
+    popped_key, pop_owner = self, keyboard
+    UIManager:setDirty(keyboard, function() return "fast", region end)
+    unpop = function()
+        popped_key, pop_owner, unpop = nil, nil, nil
+        UIManager:setDirty(keyboard, function() return "fast", region end)
+    end
+    UIManager:scheduleIn(0.15, unpop)
 end
 
 function Key:onHoldKey()
@@ -766,7 +804,7 @@ function Keyboard:_makeRow(items, height, units)
             prev_key = false
         else
             if prev_key then table.insert(group, HorizontalSpan:new{ width = gap }) end
-            local key = Key:new{
+            local key = Key:new{ keyboard = self,
                 label = item.label or "",
                 width = widths[i],
                 height = height,
@@ -801,7 +839,7 @@ function Keyboard:_buildTop()
         }
     end
     local cancel_w = math.floor(inner * (self.multiline and 0.11 or 0.13))
-    self.cancel_key = Key:new{
+    self.cancel_key = Key:new{ keyboard = self,
         label = "✕", width = cancel_w, height = self.bar_h, style = "func",
         font_size = math.floor(self.bar_h * 0.42),
         callback = function() self:_requestCancel() end,
@@ -836,7 +874,7 @@ function Keyboard:_buildTop()
         display_frame,
     }
     if self.multiline then
-        self.submit_key = Key:new{
+        self.submit_key = Key:new{ keyboard = self,
             label = ui("Fertig", "Done"), width = submit_w, height = self.bar_h,
             style = "primary", font_size = math.floor(self.bar_h * 0.34),
             callback = function() self:_submit() end,
@@ -1971,6 +2009,7 @@ function Keyboard:paintTo(bb, x, y)
         if self._dither then
             pcall(Dither.apply, bb, { x = d.x, y = d.y, w = d.w, h = math.min(d.h, self.top_h or d.h) })
         end
+        paintPop(bb, self)
         pcall(self._paintTrail, self, bb)
         return
     end
@@ -1996,6 +2035,7 @@ function Keyboard:paintTo(bb, x, y)
     end)
     -- Drawn after the cache snapshot so the trail never ends up in the cache.
     pcall(self._paintTrail, self, bb)
+    paintPop(bb, self)
 end
 
 function Keyboard:_requestCancel()
@@ -2146,6 +2186,24 @@ end
 -- UIManager has already started closing this widget when this hook runs.
 -- Never call UIManager:close() from here again: it re-enters the widget
 -- lifecycle and can leave KOReader's render mutex pointing at destroyed UI.
+-- The keyboard slides in from the bottom edge instead of popping up.
+function Keyboard:onShow()
+    local ok, Anim = pcall(require, "appdock_anim")
+    local d = self.dimen
+    if not ok or not d or not Anim.enabled(Anim.appdock) then return end
+    local rect = { x = d.x, y = d.y, w = d.w, h = d.h }
+    local base = Anim.capture(rect)
+    local sheet = base and Anim.render(self, rect)
+    if not sheet then Anim.free(base) return end
+    Anim.run{
+        region = rect, frames = 5, ease = Anim.easeOut,
+        draw = function(bb, t)
+            Anim.drawSprite(bb, base, sheet, rect, rect.x, rect.y + math.floor(rect.h * (1 - t)))
+        end,
+        cleanup = function() Anim.free(base); Anim.free(sheet) end,
+    }
+end
+
 function Keyboard:onCloseWidget()
     self._shown = false
     self._swipe, self._trail, self._trail_active, self.swipe_result = nil, nil, false, nil

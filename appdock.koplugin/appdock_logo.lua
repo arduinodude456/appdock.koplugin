@@ -8,6 +8,8 @@ local Blitbuffer = require("ffi/blitbuffer")
 local Geom = require("ui/geometry")
 local Wallpaper = require("appdock_wallpaper")
 local Widget = require("ui/widget/widget")
+local ok_set, LogoSet = pcall(require, "appdock_logoset")
+if not ok_set then LogoSet = nil end
 
 local DAppLogo = Widget:extend{
     kind = "generic",
@@ -31,12 +33,14 @@ local RASTER_LOGOS = {
     battery = "battery.png",
     calendar = "calendar.png",
     calculator = "calculator.png",
+    gallery = "gallery.png",
     document = "document.png",
     music = "music.png",
     dchat = "dchat.png",
     dockupdate = "dockupdate.png",
     minecraft = "minecraft.png",
     dockai = "dockai.png",
+    dguard = "dguard.png",
 }
 
 -- The bundled logo files never change at runtime, so the existence check is
@@ -72,6 +76,20 @@ end
 
 function DAppLogo:init()
     self.dimen = Geom:new{ w = self.size, h = self.size }
+    -- Logo sets (InkUI Manager) only apply where a widget opts in with
+    -- app_logo = true (home tiles) or force_set (the manager's previews).
+    local set = self.force_set or (self.app_logo and LogoSet and LogoSet.current()) or "standard"
+    self._set = set
+    if set == "cinnamon" and LogoSet then
+        local svg = LogoSet.svgPath(self.kind)
+        if svg then
+            self._raster = Wallpaper.buildPath(svg, self.size, self.size, true)
+            if self._raster then return end
+        end
+        set = "standard"
+    elseif set == "letters" then
+        return
+    end
     local path = rasterPath(self.kind)
     if path then
         -- Use the same guarded image loader as the working lockscreen
@@ -228,7 +246,7 @@ local EXTENDED_KINDS = {
     "archive", "bookmark", "calendar", "camera", "chat", "cloud", "code", "calculator",
     "dictionary", "document", "download", "gallery", "location", "mail", "map", "music", "palette",
     "notes", "podcast", "reading", "rss", "search", "security", "sync", "tasks", "terminal",
-    "timer", "translate", "upload", "weather", "battery", "dchat", "dockupdate", "minecraft", "rotation",
+    "timer", "translate", "upload", "weather", "battery", "dchat", "dockupdate", "minecraft", "blender", "rotation",
     "youtube", "youtube_shorts", "youtube_music", "draw", "power",
 }
 
@@ -487,7 +505,14 @@ function DAppLogo:_paintExtended(bb, x, y, size, kind)
 end
 
 function DAppLogo:paintTo(bb, x, y)
+    if LogoSet and self.app_logo and self.size >= 24 and not self.force_set and LogoSet.glow() ~= "off" then
+        pcall(LogoSet.paintGlow, bb, x, y, self.size, LogoSet.tint(self.kind), true)
+    end
+    if self._set == "letters" and LogoSet then
+        if pcall(LogoSet.paintLetter, bb, x, y, self.size, self.kind) then return end
+    end
     if self._raster then return self._raster:paintTo(bb, x, y) end
+    if self.kind == "inkui" then return self:_paintExtended(bb, x, y, self.size, "palette") end
     if self.kind == "analog_clock" then
         self:_paintClock(bb, x, y, self.size)
     elseif self.kind == "settings" then

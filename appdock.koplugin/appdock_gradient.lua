@@ -20,6 +20,7 @@ local Geom = require("ui/geometry")
 local Widget = require("ui/widget/widget")
 
 local Theme = require("appdock_theme")
+local Color = require("appdock_color")
 
 local Gradient = {}
 
@@ -59,12 +60,101 @@ local function colorAt(stops, t)
     return last.r, last.g, last.b
 end
 
+-- Cached color objects (one per distinct RGB) instead of a new FFI struct per cell.
 local function rgb(r, g, b)
-    return Blitbuffer.ColorRGB32(math.floor(r + .5), math.floor(g + .5), math.floor(b + .5), 0xFF)
+    return Color.make(math.floor(r + .5), math.floor(g + .5), math.floor(b + .5))
 end
+
+----------------------------------------------------------------------
+-- Rendered-gradient cache.
+-- Painting a gradient means ~2000 rectangles, and KOReader repaints the
+-- whole page (background plus every tile) on every tap, so on a slow ARM CPU
+-- that dominated the cost of each interaction. The result only depends on the
+-- size and the stops, so it is rendered once into an off-screen buffer and
+-- afterwards just blitted (a memcpy-speed operation in C).
+----------------------------------------------------------------------
+local cache, cache_order, cache_bytes = {}, {}, 0
+local CACHE_LIMIT_BYTES = 40 * 1024 * 1024
+local CACHE_MAX_ENTRY_BYTES = 12 * 1024 * 1024
+local CACHE_MAX_ENTRIES = 40
+
+local function signature(gradient)
+    local parts = { tostring(gradient.angle or 180) }
+    for _, stop in ipairs(gradient.stops) do parts[#parts + 1] = tostring(stop.pos) .. stop.hex end
+    return table.concat(parts, "|")
+end
+
+local function cacheTouch(key)
+    for index, value in ipairs(cache_order) do
+        if value == key then table.remove(cache_order, index); break end
+    end
+    cache_order[#cache_order + 1] = key
+end
+
+local function cacheEvict()
+    while #cache_order > 0 and (cache_bytes > CACHE_LIMIT_BYTES or #cache_order > CACHE_MAX_ENTRIES) do
+        local key = table.remove(cache_order, 1)
+        local entry = cache[key]
+        cache[key] = nil
+        if entry then
+            cache_bytes = cache_bytes - entry.bytes
+            pcall(entry.bb.free, entry.bb)
+        end
+    end
+end
+
+local function cacheStore(key, bb, bytes)
+    cache[key] = { bb = bb, bytes = bytes }
+    cache_bytes = cache_bytes + bytes
+    cacheTouch(key)
+    cacheEvict()
+end
+
+--- Drops every rendered gradient (call when memory is needed).
+function Gradient.clearCache()
+    for key, entry in pairs(cache) do
+        if entry then pcall(entry.bb.free, entry.bb) end
+        cache[key] = nil
+    end
+    cache_order, cache_bytes = {}, 0
+end
+
+local function cacheable(bb, w, h)
+    if not Color.isColor() then return false end
+    if bb.getInverse and bb:getInverse() == 1 then return false end
+    local bytes = w * h * 4
+    return bytes <= CACHE_MAX_ENTRY_BYTES
+end
+
+local paintDirect, paintRoundedDirect
 
 --- Paints `gradient` into the rectangle (x, y, w, h) of `bb`.
 function Gradient.paint(bb, x, y, w, h, gradient)
+    if type(gradient) ~= "table" or type(gradient.stops) ~= "table" or #gradient.stops < 2 or w <= 0 or h <= 0 then
+        return false
+    end
+    if cacheable(bb, w, h) then
+        local ok, done = pcall(function()
+            local key = "f|" .. signature(gradient) .. "|" .. w .. "x" .. h .. "|" .. tostring(bb:getType())
+            local entry = cache[key]
+            if not entry then
+                local off = Blitbuffer.new(w, h, bb:getType())
+                if not paintDirect(off, 0, 0, w, h, gradient) then off:free(); return false end
+                cacheStore(key, off, w * h * 4)
+                entry = cache[key]
+            else
+                cacheTouch(key)
+            end
+            bb:blitFrom(entry.bb, x, y, 0, 0, w, h)
+            return true
+        end)
+        if ok and done then return true end
+    end
+    return paintDirect(bb, x, y, w, h, gradient)
+end
+
+paintDirect = function(bb, x, y, w, h, gradient)
+    local color_mode = Color.isColor()   -- once per gradient, not once per band
     if type(gradient) ~= "table" or type(gradient.stops) ~= "table" or #gradient.stops < 2 or w <= 0 or h <= 0 then
         return false
     end
@@ -99,7 +189,7 @@ function Gradient.paint(bb, x, y, w, h, gradient)
             local t = .5 + (center_x * dx + center_y * dy) / length
             t = math.max(0, math.min(1, t))
             local r, g, b = colorAt(stops, t)
-            bb:paintRect(left, top, right - left, bottom - top, rgb(r, g, b))
+            Color.paintRect(bb, left, top, right - left, bottom - top, rgb(r, g, b), color_mode)
         end
     end
     return true
@@ -153,6 +243,35 @@ function Gradient.paintRounded(bb, x, y, w, h, radius, gradient)
     end
     radius = math.max(0, math.min(math.floor(tonumber(radius) or 0), math.floor(math.min(w, h) / 2)))
     if radius <= 1 then return Gradient.paint(bb, x, y, w, h, gradient) end
+    if cacheable(bb, w, h) then
+        -- Rounded shapes are cached as RGB32 with a transparent (calloc'ed) outside,
+        -- and composited with a straight alpha blit.
+        local ok, done = pcall(function()
+            local key = "r|" .. radius .. "|" .. signature(gradient) .. "|" .. w .. "x" .. h
+            local entry = cache[key]
+            if entry == false then return false end -- this shape failed the sanity check before
+            if entry == nil then
+                local off = Blitbuffer.new(w, h, Blitbuffer.TYPE_BBRGB32)
+                paintRoundedDirect(off, 0, 0, w, h, radius, gradient)
+                -- Sanity check: the outer corner must still be transparent.
+                local corner = off:getPixel(0, 0):getColorRGB32()
+                local middle = off:getPixel(math.floor(w / 2), math.floor(h / 2)):getColorRGB32()
+                if corner.alpha ~= 0 or middle.alpha ~= 0xFF then off:free(); cache[key] = false; return false end
+                cacheStore(key, off, w * h * 4)
+                entry = cache[key]
+            else
+                cacheTouch(key)
+            end
+            bb:alphablitFrom(entry.bb, x, y, 0, 0, w, h)
+            return true
+        end)
+        if ok and done then return true end
+    end
+    return paintRoundedDirect(bb, x, y, w, h, radius, gradient)
+end
+
+paintRoundedDirect = function(bb, x, y, w, h, radius, gradient)
+    local color_mode = Color.isColor()
     local stops = prepareStops(gradient)
     local radians = math.rad(tonumber(gradient.angle) or 180)
     local dx, dy = math.sin(radians), -math.cos(radians)
@@ -189,7 +308,7 @@ function Gradient.paintRounded(bb, x, y, w, h, radius, gradient)
                 local t = .5 + (center_x * dx + center_y * dy) / length
                 t = math.max(0, math.min(1, t))
                 local r, g, b = colorAt(stops, t)
-                bb:paintRect(x + left, y + row, right - left, step, rgb(r, g, b))
+                Color.paintRect(bb, x + left, y + row, right - left, step, rgb(r, g, b), color_mode)
             end
         end
         row = row + step

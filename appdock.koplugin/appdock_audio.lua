@@ -17,6 +17,14 @@ the working Kobo playback path without requiring the optional `wavparse` plugin.
 
 local logger = require("logger")
 local _ = require("gettext")
+local okv, Volume = pcall(require, "appdock_volume")
+if not okv then Volume = nil end
+
+local function now()
+    local ok, socket = pcall(require, "socket")
+    if ok and socket and socket.gettime then return socket.gettime() end
+    return os.time()
+end
 
 local Audio = {}
 Audio.__index = Audio
@@ -52,12 +60,21 @@ local function putU16(value)
     return string.char(value % 256, math.floor(value / 256) % 256)
 end
 
+-- `command -v` starts a shell; the answer is remembered (misses only briefly,
+-- because a tool can be installed while AppDock is running).
+local command_cache = {}
 function Audio.findCommand(name)
+    local hit = command_cache[name]
+    if hit and (hit.path or os.time() - hit.time < 30) then return hit.path end
     local pipe = io.popen("command -v " .. name .. " 2>/dev/null", "r")
     if not pipe then return nil end
     local path = pipe:read("*l")
     pipe:close()
-    if path and path ~= "" then return path end
+    if path and path ~= "" then
+        command_cache[name] = { path = path, time = os.time() }
+        return path
+    end
+    command_cache[name] = { path = nil, time = os.time() }
     return nil
 end
 
@@ -174,7 +191,20 @@ function Audio.new(path)
         instance.command = Audio.findCommand("tinyplay")
         instance.command_name = instance.command and "tinyplay" or nil
     end
-    logger.info("appdock youtube: audio backend", instance.command_name or "none")
+    if Volume then Volume.setBackend(instance.command_name) end
+    if instance.command_name == "mtk-gstreamer" then
+        -- `volume` ships with gst-plugins-base; probe once per process.
+        if Audio._has_volume_element == nil then
+            local probe = io.popen(shellQuote(gst_inspect) .. " volume 2>/dev/null", "r")
+            local out = probe and probe:read("*a") or ""
+            if probe then probe:close() end
+            Audio._has_volume_element = out:find("Factory Details", 1, true) ~= nil
+                or out:find("Element Properties", 1, true) ~= nil
+        end
+        instance.has_volume_element = Audio._has_volume_element
+    end
+    logger.info("appdock youtube: audio backend", instance.command_name or "none",
+        "gst volume element", tostring(instance.has_volume_element))
     return instance
 end
 
@@ -249,13 +279,21 @@ function Audio:startFrom(seconds)
         -- Using wavparse here silently fails on some device builds where that
         -- optional GStreamer parser is absent. Skip the RIFF chunks precisely
         -- (including LIST/JUNK metadata) and feed the PCM with its real caps.
+        local gain = Volume and Volume.softwareGain("mtk-gstreamer") or 1.0
+        self.applied_gain = gain
+        local gain_stage = ""
+        if self.has_volume_element and gain < 0.999 then
+            gain_stage = string.format(" ! volume volume=%.3f", gain)
+        end
         local pipeline = "tail -c +" .. tostring(info.data_offset + 1) .. " "
             .. shellQuote(self.clip_path)
             .. " | exec " .. shellQuote(self.command)
             .. " fdsrc fd=0 ! audio/x-raw,format=S16LE,rate=" .. tostring(info.sample_rate)
             .. ",channels=" .. tostring(info.channels)
             .. ",layout=interleaved"
-            .. " ! audioconvert ! audioresample ! mtkbtmwrpcaudiosink"
+            .. " ! audioconvert"
+            .. gain_stage
+            .. " ! audioresample ! mtkbtmwrpcaudiosink"
         -- Keep the pipeline direct: the shell reports the final command's PID
         -- for a background pipeline. `setsid` may fork when its caller is a
         -- process-group leader, so its launcher PID is not a reliable PGID.
@@ -274,6 +312,11 @@ function Audio:startFrom(seconds)
     if not self.pid then return nil, _("The audio process returned no identifier.") end
     logger.info("appdock youtube: audio started", self.command_name, "pid", self.pid)
     self.paused = false
+    self.start_offset = math.max(0, tonumber(seconds) or 0)
+    self.started_at = now()
+    self.paused_total = 0
+    self.paused_at = nil
+    Audio.active = self
     return true
 end
 
@@ -281,17 +324,53 @@ function Audio:pause()
     if self.pid and not self.paused then
         os.execute("kill -STOP " .. tostring(self.pid) .. " 2>/dev/null")
         self.paused = true
+        self.paused_at = now()
     end
 end
 
 function Audio:resume()
     if self.pid and self.paused then
+        -- A volume change made while paused needs a new pipeline: the gain is
+        -- fixed when GStreamer starts.
+        if self:_gainChanged() then
+            local position = self:position()
+            self.paused = false
+            self.paused_at = nil
+            self:startFrom(position)
+            return
+        end
         os.execute("kill -CONT " .. tostring(self.pid) .. " 2>/dev/null")
         self.paused = false
+        if self.paused_at then
+            self.paused_total = (self.paused_total or 0) + (now() - self.paused_at)
+            self.paused_at = nil
+        end
     end
 end
 
+-- Playback position in seconds, derived from the start offset and wall clock.
+function Audio:position()
+    if not self.started_at then return self.start_offset or 0 end
+    local reference = self.paused and self.paused_at or now()
+    return (self.start_offset or 0) + math.max(0, reference - self.started_at - (self.paused_total or 0))
+end
+
+function Audio:_gainChanged()
+    if self.command_name ~= "mtk-gstreamer" or not Volume or not self.has_volume_element then return false end
+    local wanted = Volume.softwareGain("mtk-gstreamer")
+    return math.abs(wanted - (self.applied_gain or 1.0)) > 0.001
+end
+
+-- Called when the volume changes while this instance is playing. The GStreamer
+-- gain is fixed when the pipeline starts, so a running pipeline is restarted at
+-- the current position (a short gap of a few hundred milliseconds).
+function Audio:applyVolume()
+    if not self.pid or self.paused or not self:_gainChanged() then return end
+    self:startFrom(self:position())
+end
+
 function Audio:stop()
+    if Audio.active == self then Audio.active = nil end
     if self.pid then
         os.execute("kill -TERM " .. tostring(self.pid) .. " 2>/dev/null")
         self.pid = nil
@@ -301,6 +380,103 @@ function Audio:stop()
     end
     self.clip_path = nil
     self.paused = false
+end
+
+
+----------------------------------------------------------------
+-- Live audio: raw PCM that is still being written
+----------------------------------------------------------------
+-- The streaming converter appends raw s16le PCM to a file while the video is
+-- converted. The player follows that file with `tail -f` and feeds the same
+-- backends as above. Pause/resume, position and stop work like for a WAV.
+
+local LiveAudio = setmetatable({}, { __index = Audio })
+LiveAudio.__index = LiveAudio
+
+function Audio.newLive(pcm_path, rate, channels)
+    local instance = Audio.new(pcm_path)
+    instance.live = true
+    instance.rate = tonumber(rate) or 44100
+    instance.channels = tonumber(channels) or 2
+    instance.tail_pid_path = tostring(pcm_path) .. ".tailpid"
+    if instance.command_name == "tinyplay" then
+        -- tinyplay cannot read raw PCM from a pipe.
+        instance.command, instance.command_name = nil, nil
+    end
+    return setmetatable(instance, LiveAudio)
+end
+
+function LiveAudio:getError()
+    if self.command then return nil end
+    return _("No supported audio output was found for live playback. AppDock uses gst-launch-1.0 with mtkbtmwrpcaudiosink or aplay.")
+end
+
+function LiveAudio:_killTail()
+    local file = io.open(self.tail_pid_path, "rb")
+    if not file then return end
+    local pid = tonumber((file:read("*a") or ""):match("%d+"))
+    file:close()
+    os.remove(self.tail_pid_path)
+    if pid and pid > 1 then os.execute("kill -TERM " .. tostring(pid) .. " 2>/dev/null") end
+end
+
+function LiveAudio:startFrom(seconds)
+    if not self.command then return nil, self:getError() end
+    local probe = io.open(self.path, "rb")
+    if not probe then return nil, _("The live audio data is not available yet.") end
+    probe:close()
+    self:stop()
+    seconds = math.max(0, tonumber(seconds) or 0)
+    local block = self.channels * 2
+    local offset = math.floor(seconds * self.rate) * block
+    local source = "sh -c " .. shellQuote("echo $$ >" .. shellQuote(self.tail_pid_path)
+        .. "; exec tail -c +" .. tostring(offset + 1) .. " -f " .. shellQuote(self.path))
+    local command
+    if self.command_name == "mtk-gstreamer" then
+        local gain = Volume and Volume.softwareGain("mtk-gstreamer") or 1.0
+        self.applied_gain = gain
+        local gain_stage = ""
+        if self.has_volume_element and gain < 0.999 then
+            gain_stage = string.format(" ! volume volume=%.3f", gain)
+        end
+        command = source .. " | exec " .. shellQuote(self.command)
+            .. " fdsrc fd=0 ! audio/x-raw,format=S16LE,rate=" .. tostring(self.rate)
+            .. ",channels=" .. tostring(self.channels) .. ",layout=interleaved"
+            .. " ! audioconvert" .. gain_stage .. " ! audioresample ! mtkbtmwrpcaudiosink"
+    else
+        command = source .. " | exec " .. shellQuote(self.command)
+            .. " -q -t raw -f S16_LE -r " .. tostring(self.rate) .. " -c " .. tostring(self.channels)
+    end
+    local pipe = io.popen(command .. " >/dev/null 2>&1 & echo $!", "r")
+    if not pipe then return nil, _("The audio process could not be started.") end
+    self.pid = tonumber(pipe:read("*l"))
+    pipe:close()
+    if not self.pid then return nil, _("The audio process returned no identifier.") end
+    logger.info("appdock youtube: live audio started", self.command_name, "pid", self.pid)
+    self.paused = false
+    self.start_offset = seconds
+    self.started_at = now()
+    self.paused_total = 0
+    self.paused_at = nil
+    Audio.active = self
+    return true
+end
+
+function LiveAudio:stop()
+    if Audio.active == self then Audio.active = nil end
+    if self.pid then
+        os.execute("kill -CONT " .. tostring(self.pid) .. " 2>/dev/null")
+        os.execute("kill -TERM " .. tostring(self.pid) .. " 2>/dev/null")
+        self.pid = nil
+    end
+    self:_killTail()
+    self.paused = false
+end
+
+if Volume and Volume.onChange then
+    Volume.onChange(function()
+        if Audio.active then Audio.active:applyVolume() end
+    end)
 end
 
 return Audio

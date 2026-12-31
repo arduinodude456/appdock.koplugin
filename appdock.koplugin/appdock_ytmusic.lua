@@ -201,7 +201,6 @@ end
 function Music.buildAudioDownloadCommand(ytdlp, source_file, source)
     return shellQuote(ytdlp)
         .. " --no-playlist --newline --no-warnings --no-cache-dir"
-        .. " --extractor-args " .. shellQuote("youtube:player_client=android")
         .. " --concurrent-fragments 4"
         .. " -f " .. shellQuote("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best")
         .. " -o " .. shellQuote(source_file)
@@ -652,7 +651,6 @@ function Music.buildSearchCommand(ytdlp, query)
     return shellQuote(ytdlp)
         .. " --no-warnings --no-cache-dir --flat-playlist --skip-download"
         .. " --socket-timeout 20 --retries 1 --extractor-retries 1 --playlist-end 8"
-        .. " --extractor-args " .. shellQuote("youtube:player_client=android")
         .. " --print " .. shellQuote("%(id)s\t%(title)s\t%(duration)s\t%(uploader)s\t%(thumbnail)s")
         .. " " .. shellQuote("ytsearch8:" .. query)
 end

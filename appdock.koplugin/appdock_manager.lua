@@ -305,7 +305,7 @@ function AppDockManager:showDialog()
     table.insert(buttons, { { text = _("Widgets"), enabled = false } })
     local widgets = {
         { id = "clock", title = _("Clock in status bar") },
-        { id = "status", title = _("Device status card") },
+        { id = "status", title = _("Reading stats card") },
         { id = "reading_hint", title = _("Current book card") },
     }
     for _, widget in ipairs(widgets) do

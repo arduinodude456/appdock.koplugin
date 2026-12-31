@@ -50,7 +50,7 @@ Glass.COLORS = {
 local native_cache = {}
 local function nativeColor(c, alpha)
     local a = math.max(0, math.min(255, math.floor((alpha or c.a) + .5)))
-    local key = c.r .. "," .. c.g .. "," .. c.b .. "," .. a
+    local key = ((c.r * 256 + c.g) * 256 + c.b) * 256 + a
     local value = native_cache[key]
     -- ColorRGB32 values have a device-specific __eq metamethod which may
     -- dereference its other operand even when comparing against nil.
@@ -71,20 +71,26 @@ function Glass.solid(c)
     return c.gray
 end
 
-local function fillRun(bb, x, y, w, c, cover)
-    if w <= 0 then return end
+-- Screen.isColorEnabled does a settings lookup behind a pcall; fillRun runs once per pixel run (thousands per
+-- icon), so the answer is taken once per drawShape/drawIcon call instead.
+local cur_color = nil
+local function fillBlock(bb, x, y, w, h, c, cover)
+    if w <= 0 or h <= 0 then return end
     cover = cover or 1
-    if isColor() and bb.blendRectRGB32 then
+    local color = cur_color
+    if color == nil then color = isColor() end
+    if color and bb.blendRectRGB32 then
         local alpha = c.a * cover
         if alpha < 1 then return end
         local value = nativeColor(c, alpha)
         if value then
-            bb:blendRectRGB32(x, y, w, 1, value)
+            bb:blendRectRGB32(x, y, w, h, value)
             return
         end
     end
-    if cover >= 0.5 then bb:paintRect(x, y, w, 1, c.gray) end
+    if cover >= 0.5 then bb:paintRect(x, y, w, h, c.gray) end
 end
+local function fillRun(bb, x, y, w, c, cover) return fillBlock(bb, x, y, w, 1, c, cover) end
 
 -- Rounded shapes -----------------------------------------------------------
 -- clip_w (optional) cuts the shape with a straight vertical edge, which is
@@ -92,12 +98,21 @@ end
 function Glass.drawShape(bb, x, y, width, height, radius, c, clip_w)
     width, height = math.floor(width), math.floor(height)
     if width < 1 or height < 1 then return end
+    cur_color = isColor()
     radius = math.max(0, math.min(radius or 0, width / 2, height / 2))
-    for row = 0, height - 1 do
+    -- rows below the top and above the bottom corner arcs are all identical: draw them as one block
+    local mid_first = math.ceil(radius - .5)
+    if mid_first < 0 then mid_first = 0 end
+    local mid_last = math.floor(height - radius - .5)
+    if mid_last > height - 1 then mid_last = height - 1 end
+    local row = 0
+    while row < height do
         local yc = row + .5
         local dy = 0
         if yc < radius then dy = radius - yc
         elseif yc > height - radius then dy = yc - (height - radius) end
+        local rows = 1
+        if dy == 0 and row >= mid_first and row <= mid_last then rows = mid_last - row + 1 end
         local inset = 0
         if dy > 0 then inset = radius - math.sqrt(math.max(0, radius * radius - dy * dy)) end
         local left, right = inset, width - inset
@@ -105,13 +120,15 @@ function Glass.drawShape(bb, x, y, width, height, radius, c, clip_w)
         if right > left then
             local first = math.ceil(left)
             local last = math.floor(right)
-            if last > first then fillRun(bb, x + first, y + row, last - first, c, 1) end
+            if last > first then fillBlock(bb, x + first, y + row, last - first, rows, c, 1) end
             local left_cover = first - left
-            if left_cover > 0.04 and first - 1 >= 0 then fillRun(bb, x + first - 1, y + row, 1, c, left_cover) end
+            if left_cover > 0.04 and first - 1 >= 0 then fillBlock(bb, x + first - 1, y + row, 1, rows, c, left_cover) end
             local right_cover = right - last
-            if right_cover > 0.04 and last >= first then fillRun(bb, x + last, y + row, 1, c, right_cover) end
+            if right_cover > 0.04 and last >= first then fillBlock(bb, x + last, y + row, 1, rows, c, right_cover) end
         end
+        row = row + rows
     end
+    cur_color = nil
 end
 
 -- Vector icons ----------------------------------------------------------------
@@ -287,18 +304,41 @@ local function iconRuns(kind, size)
         local B = newBuilder()
         build(B)
         local inv = 1 / size
+        local prims = B.prims
+        -- alpha grid (row-major): every primitive only visits the pixels inside its own bounding box and the
+        -- grid keeps the maximum coverage, which is exactly what the former per-pixel loop over all primitives
+        -- computed.
+        local grid = {}
+        local floor, ceil = math.floor, math.ceil
+        for k = 1, #prims do
+            local p = prims[k]
+            -- pixel centres u = (i + .5) * inv with p.x0 <= u <= p.x1
+            local i0 = math.max(0, ceil(p.x0 * size - .5))
+            local i1 = math.min(size - 1, floor(p.x1 * size - .5))
+            local j0 = math.max(0, ceil(p.y0 * size - .5))
+            local j1 = math.min(size - 1, floor(p.y1 * size - .5))
+            for j = j0, j1 do
+                local v = (j + .5) * inv
+                if v >= p.y0 and v <= p.y1 then
+                    local base = j * size
+                    for i = i0, i1 do
+                        local u = (i + .5) * inv
+                        if u >= p.x0 and u <= p.x1 then
+                            local a = coverage(p, u, v, size)
+                            if a > (grid[base + i] or 0) then grid[base + i] = a end
+                        end
+                    end
+                end
+            end
+        end
         for j = 0, size - 1 do
-            local v = (j + .5) * inv
+            local base = j * size
             local run_start, run_alpha
             for i = 0, size do
                 local alpha = 0
                 if i < size then
-                    local u = (i + .5) * inv
-                    for _, p in ipairs(B.prims) do
-                        local a = coverage(p, u, v, size)
-                        if a > alpha then alpha = a; if alpha >= 1 then break end end
-                    end
-                    alpha = math.floor(alpha * 8 + .5) / 8
+                    local g = grid[base + i]
+                    if g then alpha = floor(g * 8 + .5) / 8 end
                 end
                 if run_alpha and alpha ~= run_alpha then
                     if run_alpha > 0 then runs[#runs + 1] = { x = run_start, y = j, len = i - run_start, a = run_alpha } end
@@ -314,9 +354,13 @@ end
 
 function Glass.drawIcon(bb, x, y, size, kind, c)
     size = math.max(4, math.floor(size))
-    for _, run in ipairs(iconRuns(kind, size)) do
+    local runs = iconRuns(kind, size)
+    cur_color = isColor()
+    for i = 1, #runs do
+        local run = runs[i]
         fillRun(bb, x + run.x, y + run.y, run.len, c, run.a)
     end
+    cur_color = nil
 end
 
 -- Blurred + tinted copy of whatever is currently on screen -------------------

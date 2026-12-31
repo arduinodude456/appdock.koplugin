@@ -38,6 +38,8 @@ local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
 if not ok_lfs then lfs = require("lfs") end
 
 local Screen = Device.screen
+local ok_ink, InkUI = pcall(require, "appdock_inkui")
+local LAST_TAP = nil
 local FileBrowser = {}
 FileBrowser.__index = FileBrowser
 
@@ -262,6 +264,15 @@ local function copyFile(source, target)
     return true
 end
 
+-- DGuard is a system component: its files (and any folder that contains them)
+-- can never be deleted, moved or renamed from the file browser.
+local function isDGuardProtected(path)
+    local ok, DGuard = pcall(require, "appdock_dguard")
+    if not ok or type(DGuard) ~= "table" or type(DGuard.isProtectedPath) ~= "function" then return false end
+    local checked, protected = pcall(DGuard.isProtectedPath, path)
+    return checked and protected == true
+end
+
 local function removeTree(path)
     local attributes = lstat(path)
     if not attributes then return false, _("The item no longer exists.") end
@@ -289,6 +300,9 @@ end
 local function removePath(path)
     if not validStoragePath(path) or path == STORAGE_ROOT then
         return false, _("This item cannot be deleted.")
+    end
+    if isDGuardProtected(path) then
+        return false, _("DGuard is a system component and cannot be deleted.")
     end
     return removeTree(path)
 end
@@ -328,6 +342,9 @@ local function transfer(source, destination, move)
     if not source_attributes then return false, _("Source does not exist.") end
     if move and parentPath(source) == destination then
         return false, _("The item is already in this folder.")
+    end
+    if move and isDGuardProtected(source) then
+        return false, _("DGuard is a system component and cannot be moved.")
     end
     if source_attributes.mode == "directory" and isInside(destination, source) then
         return false, _("A folder cannot be copied into itself.")
@@ -410,6 +427,7 @@ end
 
 -- Drawn icons: no dependency on exotic font glyphs.
 local function folderGlyph(size, fg)
+    fg = fg or Blitbuffer.COLOR_WHITE
     local w, h = math.floor(size * .52), math.floor(size * .40)
     local tab_w, tab_h = math.floor(w * .42), math.max(scale(3), math.floor(h * .22))
     return OverlapGroup:new{
@@ -446,7 +464,7 @@ function FileIcon:init()
     local accent = ACCENTS[category] or ACCENTS.other
     local content
     if category == "folders" then
-        content = folderGlyph(size, accent.fg)
+        content = folderGlyph(size, Blitbuffer.COLOR_WHITE)
     else
         local tag = self.tag
         if not tag then
@@ -455,11 +473,11 @@ function FileIcon:init()
         end
         local unit = scale(10) / 10
         local nominal = math.max(9, math.floor(size / unit * .27))
-        content = label(tag, nominal, accent.fg, true, size - scale(4))
+        content = label(tag, nominal, Blitbuffer.COLOR_WHITE, true, size - scale(4))
     end
     self.dimen = Geom:new{ w = size, h = size }
     self[1] = FrameContainer:new{
-        width = size, height = size, padding = 0, bordersize = 0, radius = math.floor(size * .24), background = accent.bg,
+        width = size, height = size, padding = 0, bordersize = 0, radius = math.floor(size * .26), background = accent.fg,
         CenterContainer:new{ dimen = Geom:new{ w = size, h = size }, content },
     }
 end
@@ -480,7 +498,11 @@ function Tappable:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     return InputContainer.paintTo(self, bb, x, y)
 end
-function Tappable:onTapAppDock() if self.callback then self.callback() end return true end
+function Tappable:onTapAppDock(_, ges)
+    LAST_TAP = ges and ges.pos and { x = ges.pos.x, y = ges.pos.y } or nil
+    if self.callback then self.callback() end
+    return true
+end
 function Tappable:onHoldAppDock() if self.hold_callback then self.hold_callback() end return true end
 
 local Button = Tappable:extend{ title = "", font_size = 17, background = nil, foreground = nil, flat = false, active = false }
@@ -489,7 +511,8 @@ function Button:init()
     local fg = self.foreground or PALETTE.on_surface
     local bg = self.background or PALETTE.surface
     if self.active then bg, fg = PALETTE.primary, PALETTE.on_primary end
-    local border = self.flat and 0 or scale(1)
+    local border = 0
+    if not self.background and not self.active then bg = PALETTE.surface_alt end
     local inner_w, inner_h = self.width - 2 * border, self.height - 2 * border
     local frame_bg = bg
     if self.flat then frame_bg = self.active and bg or self.background end
@@ -544,8 +567,8 @@ function FileRow:init()
     table.insert(items, { widget = subtitle, x = x, y = y + title_h + gap })
     self.layout = { google_files_row = true, title = self.title, subtitle = self.subtitle }
     self[1] = FrameContainer:new{
-        width = width, height = height, padding = 0, bordersize = 0, radius = scale(12),
-        background = self.selected and PALETTE.primary or nil,
+        width = width, height = height, padding = 0, bordersize = 0, radius = scale(16),
+        background = self.selected and PALETTE.primary or PALETTE.surface,
         stack(width, height, items),
     }
 end
@@ -707,6 +730,7 @@ function FileBrowser:_preferences(context)
     preferences.sort_desc = preferences.sort_desc == true
     preferences.view_mode = preferences.view_mode == "grid" and "grid" or "list"
     preferences.recent = type(preferences.recent) == "table" and preferences.recent or {}
+    preferences.pinned = type(preferences.pinned) == "table" and preferences.pinned or {}
     return preferences, owner
 end
 function FileBrowser:_savePreferences(context)
@@ -967,11 +991,36 @@ end
 ---------------------------------------------------------------------------
 -- Navigation
 ---------------------------------------------------------------------------
-function FileBrowser:refresh(instance, context)
+-- kind: "open" (Tinte fliesst), "back", "next"/"prev" (Seite schiebt). apply aendert nur den Zustand.
+function FileBrowser:_go(instance, context, kind, apply)
+    local appdock = context.manager and context.manager.appdock
+    if not (ok_ink and InkUI and InkUI.canTransition(appdock, context)) then
+        apply(); context.requestRebuild("ui"); return
+    end
+    local rect = { x = context.dimen.x or 0, y = context.dimen.y or 0, w = context.dimen.w, h = context.dimen.h }
+    local common = {
+        appdock = appdock, mid = apply, pane_x = rect.x, pane_y = rect.y,
+        build_new = function() return self:buildPane(instance, context) end,
+        done = function() InkUI.quietRebuild(context, instance) end,
+        instant = function() context.requestRebuild("ui") end,
+    }
+    if kind == "next" or kind == "prev" then
+        common.rect, common.direction = rect, kind == "next" and "left" or "right"
+        InkUI.push(common)
+    else
+        common.origin = LAST_TAP or { x = rect.x + rect.w / 2, y = rect.y + rect.h / 2 }
+        common.pal = InkUI.palette(Theme, appdock)
+        common.direction = kind == "open" and "down" or "up"
+        InkUI.flood(common)
+    end
+    LAST_TAP = nil
+end
+
+function FileBrowser:refresh(instance, context, quiet)
     local state = self:_ensureState(instance, context)
     state.recent_cache, state.disk = nil, nil
     if not state.home_mode then self:_load(state, self:_preferences(context)) end
-    context.requestRebuild("ui")
+    if not quiet then context.requestRebuild("ui") end
 end
 function FileBrowser:enterDirectory(instance, context, path)
     local attributes = type(path) == "string" and lfs.attributes(path) or nil
@@ -980,15 +1029,19 @@ function FileBrowser:enterDirectory(instance, context, path)
         return
     end
     local state = self:_ensureState(instance, context)
-    resetView(state)
-    state.path, state.home_mode, state.sort_mode, state.category = path, false, false, nil
-    self:refresh(instance, context)
+    self:_go(instance, context, "open", function()
+        resetView(state)
+        state.path, state.home_mode, state.sort_mode, state.category = path, false, false, nil
+        self:refresh(instance, context, true)
+    end)
 end
 function FileBrowser:showHome(instance, context)
     local state = self:_ensureState(instance, context)
-    resetView(state)
-    state.path, state.home_mode, state.sort_mode, state.category = STORAGE_ROOT, true, false, nil
-    self:refresh(instance, context)
+    self:_go(instance, context, "back", function()
+        resetView(state)
+        state.path, state.home_mode, state.sort_mode, state.category = STORAGE_ROOT, true, false, nil
+        self:refresh(instance, context, true)
+    end)
 end
 function FileBrowser:openInternalStorage(instance, context)
     self:enterDirectory(instance, context, STORAGE_ROOT)
@@ -998,9 +1051,11 @@ function FileBrowser:sortMyFiles(instance, context, category)
     if category then preferences.sort_category = category end
     self:_savePreferences(context)
     local state = self:_ensureState(instance, context)
-    resetView(state)
-    state.path, state.home_mode, state.sort_mode, state.category = STORAGE_ROOT, false, true, preferences.sort_category or "all"
-    self:refresh(instance, context)
+    self:_go(instance, context, "open", function()
+        resetView(state)
+        state.path, state.home_mode, state.sort_mode, state.category = STORAGE_ROOT, false, true, preferences.sort_category or "all"
+        self:refresh(instance, context, true)
+    end)
 end
 function FileBrowser:setCategory(instance, context, category)
     self:sortMyFiles(instance, context, category)
@@ -1014,7 +1069,12 @@ function FileBrowser:goUp(instance, context)
     if state.sort_mode or state.path == STORAGE_ROOT or not isInside(state.path, STORAGE_ROOT) then
         self:showHome(instance, context)
     else
-        self:enterDirectory(instance, context, parentPath(state.path))
+        local target = parentPath(state.path)
+        self:_go(instance, context, "back", function()
+            resetView(state)
+            state.path = target
+            self:refresh(instance, context, true)
+        end)
     end
     return true
 end
@@ -1188,6 +1248,10 @@ function FileBrowser:showRename(instance, context, entry)
             local name, problem = validName(value)
             if not name then UIManager:show(InfoMessage:new{ text = problem }); return end
             if name == entry.name then return end
+            if isDGuardProtected(entry.path) then
+                UIManager:show(InfoMessage:new{ text = _("DGuard is a system component and cannot be renamed.") })
+                return
+            end
             local target = parentPath(entry.path) .. "/" .. name
             -- FAT is case-insensitive: "a.txt" -> "A.txt" is a legal rename.
             if lfs.attributes(target) and name:lower() ~= entry.name:lower() then
@@ -1366,6 +1430,17 @@ function FileBrowser:showEntryActions(instance, context, entry)
     if #handlers > 0 and context.manager and context.manager.showFileHandlerChoices then
         table.insert(buttons, { { text = _("Open with ..."), callback = closeThen(function() context.manager:showFileHandlerChoices(entry.path, handlers) end) } })
     end
+    if entry.is_dir then
+        local preferences = self:_preferences(context)
+        local pinned_at
+        for index, path in ipairs(preferences.pinned) do if path == entry.path then pinned_at = index end end
+        table.insert(buttons, { { text = pinned_at and _("Unpin from Home") or _("Pin to Home"), callback = closeThen(function()
+            if pinned_at then table.remove(preferences.pinned, pinned_at) else table.insert(preferences.pinned, 1, entry.path) end
+            while #preferences.pinned > 8 do table.remove(preferences.pinned) end
+            self:_savePreferences(context)
+            context.requestRebuild("ui")
+        end) } })
+    end
     table.insert(buttons, { { text = _("Select"), callback = closeThen(function() self:setSelecting(instance, context, true, entry) end) },
                             { text = _("Details"), callback = closeThen(function() self:showDetails(instance, context, entry) end) } })
     table.insert(buttons, { { text = _("Rename"), callback = closeThen(function() self:showRename(instance, context, entry) end) } })
@@ -1391,6 +1466,15 @@ function FileBrowser:showMenu(instance, context)
     local buttons = {}
     if not state.sort_mode and state.query == "" then
         table.insert(buttons, { { text = _("New folder"), callback = closeThen(function() self:showNewFolder(instance, context) end) } })
+    end
+    if not state.sort_mode and not state.home_mode and state.path ~= STORAGE_ROOT then
+        local pinned_at
+        for index, path in ipairs(preferences.pinned) do if path == state.path then pinned_at = index end end
+        table.insert(buttons, { { text = pinned_at and _("Unpin this folder") or _("Pin this folder to Home"), callback = closeThen(function()
+            if pinned_at then table.remove(preferences.pinned, pinned_at) else table.insert(preferences.pinned, 1, state.path) end
+            self:_savePreferences(context)
+            context.requestRebuild("ui")
+        end) } })
     end
     table.insert(buttons, { { text = _("Select items"), callback = closeThen(function() self:setSelecting(instance, context, true) end) } })
     if state.sort_mode then
@@ -1428,9 +1512,8 @@ function FileBrowser:openMarkUPFile(instance, context, path)
     if not ok then UIManager:show(InfoMessage:new{ text = _("Install MarkUP from AppStore first.\n\n") .. tostring(err or "") }) end
 end
 function FileBrowser:openFile(instance, context, path, supported)
-    if not supported then UIManager:show(InfoMessage:new{ text = _("KOReader has no reader engine for this file type.") }); return end
-    UIManager:close(context.host)
-    UIManager:nextTick(function() local ReaderUI = require("apps/reader/readerui"); ReaderUI:showReader(path) end)
+    -- KOReader's reading engine has been removed; documents open in DReader only.
+    UIManager:show(InfoMessage:new{ text = _("No reader available for this file type. Install DReader from the AppStore.") })
 end
 function FileBrowser:openEntry(instance, context, entry)
     if entry.is_dir then self:enterDirectory(instance, context, entry.path); return end
@@ -1455,7 +1538,11 @@ end
 function FileBrowser:_fileSubtitle(context, entry, show_location)
     local parts = {}
     if show_location then table.insert(parts, displayPath(parentPath(entry.path))) end
-    table.insert(parts, entry.is_dir and _("Folder") or humanSize(entry.size))
+    if entry.is_dir then
+        table.insert(parts, show_location and _("Folder") or string.format(_("%d items"), countChildren(entry.path)))
+    else
+        table.insert(parts, humanSize(entry.size))
+    end
     if not show_location then
         local date = formatDate(entry.modified)
         if date ~= "" then table.insert(parts, date) end
@@ -1497,6 +1584,35 @@ function FileBrowser:_buildSearchRow(instance, context, state, width, margin)
         table.insert(widgets, Button:new{ title = "×", font_size = 26, width = height, height = height, callback = function() self:clearSearch(instance, context) end })
     end
     return rowOf(margin, scale(8), widgets)
+end
+
+function FileBrowser:_buildCrumbs(instance, context, state, width, margin)
+    local height, gap = scale(34), scale(4)
+    local names, paths = { _("Internal") }, { STORAGE_ROOT }
+    local rest = state.path:sub(#STORAGE_ROOT + 2)
+    local walk = STORAGE_ROOT
+    for part in rest:gmatch("[^/]+") do
+        walk = walk .. "/" .. part
+        names[#names + 1], paths[#paths + 1] = part, walk
+    end
+    local avail, shown = width - 2 * margin, {}
+    local function chipWidth(text) return label(text, 15, PALETTE.on_surface, true):getSize().w + scale(26) end
+    local used = 0
+    for index = #names, 1, -1 do
+        local w = math.min(chipWidth(names[index]), math.floor(avail * .6))
+        if index < #names and used + w + gap > avail - scale(34) then
+            table.insert(shown, 1, { text = "…", w = scale(30), path = paths[index] })
+            break
+        end
+        table.insert(shown, 1, { text = names[index], w = w, path = paths[index], last = index == #names })
+        used = used + w + gap
+    end
+    local chips = {}
+    for _i, item in ipairs(shown) do
+        table.insert(chips, Button:new{ title = item.text, font_size = 15, width = item.w, height = height, active = item.last,
+            callback = function() if not item.last then self:enterDirectory(instance, context, item.path) end end })
+    end
+    return rowOf(margin, gap, chips), height
 end
 
 function FileBrowser:_buildToolbar(instance, context, state, preferences, width, margin, total)
@@ -1556,12 +1672,18 @@ function FileBrowser:_fillBrowse(content, instance, context, state, preferences,
     table.insert(content, self:_buildToolbar(instance, context, state, preferences, width, margin, total))
     table.insert(content, vspan(scale(8)))
     local used = margin + search_h + scale(10) + tool_h + scale(8)
+    if not state.sort_mode and state.query == "" and not state.selecting and state.path and isInside(state.path, STORAGE_ROOT) then
+        local crumbs, crumb_h = self:_buildCrumbs(instance, context, state, width, margin)
+        table.insert(content, crumbs)
+        table.insert(content, vspan(scale(8)))
+        used = used + crumb_h + scale(8)
+    end
     local bar_h = state.selecting and scale(52) or 0
     local footer_h = scale(44)
     local reserve = margin + footer_h + (bar_h > 0 and (bar_h + scale(8)) or 0)
     local list_h = math.max(scale(80), height - used - reserve)
 
-    local row_h = scale(64)
+    local row_h = scale(68)
     local per_page, columns, tile_h, tile_w = 1, 1, scale(124), 0
     if grid then
         columns = landscape and 5 or 3
@@ -1569,9 +1691,10 @@ function FileBrowser:_fillBrowse(content, instance, context, state, preferences,
         local rows = math.max(1, math.floor((list_h + gap) / (tile_h + gap)))
         per_page = rows * columns
     else
-        per_page = math.max(1, math.floor(list_h / (row_h + scale(1))))
+        per_page = math.max(1, math.floor(list_h / (row_h + scale(6))))
     end
     local pages = math.max(1, math.ceil(total / per_page))
+    state.pages = pages
     state.page = clamp(state.page or 1, 1, pages)
     local first = (state.page - 1) * per_page + 1
     local last = math.min(total, first + per_page - 1)
@@ -1631,8 +1754,8 @@ function FileBrowser:_fillBrowse(content, instance, context, state, preferences,
                 })
             end
             table.insert(content, rowOf(margin, 0, widgets))
-            table.insert(content, rowOf(margin, 0, { divider(width - 2 * margin) }))
-            used_list = used_list + row_h + scale(1)
+            table.insert(content, vspan(scale(6)))
+            used_list = used_list + row_h + scale(6)
         end
     end
     table.insert(content, vspan(math.max(0, list_h - used_list)))
@@ -1648,14 +1771,10 @@ function FileBrowser:_fillBrowse(content, instance, context, state, preferences,
     local previous_widget = emptySizedWidget(pager_w, footer_h)
     local next_widget = emptySizedWidget(pager_w, footer_h)
     if state.page > 1 then
-        previous_widget = Button:new{ title = "‹", font_size = 28, width = pager_w, height = footer_h, callback = function()
-            state.page = state.page - 1; context.requestRebuild("ui")
-        end }
+        previous_widget = Button:new{ title = "‹", font_size = 28, width = pager_w, height = footer_h, callback = function() self:_go(instance, context, "prev", function() state.page = state.page - 1 end) end }
     end
     if state.page < pages then
-        next_widget = Button:new{ title = "›", font_size = 28, width = pager_w, height = footer_h, callback = function()
-            state.page = state.page + 1; context.requestRebuild("ui")
-        end }
+        next_widget = Button:new{ title = "›", font_size = 28, width = pager_w, height = footer_h, callback = function() self:_go(instance, context, "next", function() state.page = state.page + 1 end) end }
     end
     table.insert(content, rowOf(margin, 0, { previous_widget, centeredText(width - 2 * margin - 2 * pager_w, footer_h, info, 15, PALETTE.on_variant, false), next_widget }))
 
@@ -1762,6 +1881,12 @@ function FileBrowser:_fillHome(content, instance, context, state, preferences, w
     -- Quick access
     local chips = { { title = _("Internal storage"), callback = function() self:openInternalStorage(instance, context) end } }
     local shortcuts = 0
+    for _i, path in ipairs(preferences.pinned) do
+        if shortcuts < 2 and lfs.attributes(path, "mode") == "directory" then
+            shortcuts = shortcuts + 1
+            table.insert(chips, { title = "★ " .. basename(path), callback = function() self:enterDirectory(instance, context, path) end })
+        end
+    end
     for _i, folder in ipairs(STANDARD_FOLDERS) do
         if shortcuts < 2 and lfs.attributes(STORAGE_ROOT .. "/" .. folder, "mode") == "directory" then
             shortcuts = shortcuts + 1
@@ -1796,7 +1921,20 @@ function FileBrowser:buildPane(instance, context)
     if not state.home_mode and not state.entries and not state.error then
         self:_load(state, preferences)
     end
-    local pane = WidgetContainer:new{ dimen = Geom:new{ w = width, h = height } }
+    local pane = InputContainer:new{ dimen = Geom:new{ w = width, h = height } }
+    pane.ges_events = { SwipeFiles = { GestureRange:new{ ges = "swipe", range = function() return pane.dimen end } } }
+    function pane.onSwipeFiles(_, _, ges)
+        if state.home_mode then return false end
+        local pages = state.pages or 1
+        if ges.direction == "west" and state.page < pages then
+            self:_go(instance, context, "next", function() state.page = state.page + 1 end); return true
+        elseif ges.direction == "east" then
+            if state.page > 1 then self:_go(instance, context, "prev", function() state.page = state.page - 1 end)
+            else self:goUp(instance, context) end
+            return true
+        end
+        return false
+    end
     local content = VerticalGroup:new{ align = "left" }
     local recent_count, pages, total = 0, 1, 0
     if state.error then

@@ -58,7 +58,9 @@ local STRINGS = {
         place_everywhere = "Everywhere",
         pick_species = "Choose an animal", pick_place = "Where should the pet appear?",
         name_dialog = "Name your pet", save = "Save", cancel = "Cancel",
-        shelf_recent = "Recently read", shelf_featured = "Featured",
+        shelf_recent = "Recently read", shelf_featured = "Featured", shelf_continue = "Continue reading",
+        stats_title = "Reading stats view", stats_sub = "Home screen card: %s", pick_stats = "Reading stats view",
+        stats_text = "Text", stats_bars = "Bars (7 days)", stats_ring = "Ring (daily goal)",
         shelf_empty = "No books yet. Open a book and it appears here.",
     },
     de = {
@@ -82,7 +84,9 @@ local STRINGS = {
         place_everywhere = "Überall",
         pick_species = "Tierart wählen", pick_place = "Wo soll das Tier erscheinen?",
         name_dialog = "Gib deinem Tier einen Namen", save = "Speichern", cancel = "Abbrechen",
-        shelf_recent = "Zuletzt gelesen", shelf_featured = "Empfohlen",
+        shelf_recent = "Zuletzt gelesen", shelf_featured = "Empfohlen", shelf_continue = "Weiterlesen",
+        stats_title = "Lesestatistik-Ansicht", stats_sub = "Karte auf dem Homescreen: %s", pick_stats = "Lesestatistik-Ansicht",
+        stats_text = "Text", stats_bars = "Balken (7 Tage)", stats_ring = "Ring (Tagesziel)",
         shelf_empty = "Noch keine Bücher. Öffne ein Buch, dann erscheint es hier.",
     },
 }
@@ -126,9 +130,9 @@ function Features.isFocusEnabled(appdock)
     return appdock ~= nil and appdock.settings ~= nil and Features.config(appdock).focus.enabled == true
 end
 
---- Apps that focus mode hides: YouTube (all three DApps) and games.
+--- Apps that focus mode hides: YouTube (all three DApps), Reddit and games.
 local BLOCKED_IDS = {
-    youtube = true, youtube_shorts = true, youtube_music = true, doom = true,
+    youtube = true, youtube_shorts = true, youtube_music = true, reddit = true, doom = true,
 }
 
 function Features.isFocusBlocked(appdock, app)
@@ -175,12 +179,15 @@ end
 ---------------------------------------------------------------------------
 
 local function choiceDialog(appdock, title, options, on_pick)
+    -- Inside Settings the choice opens as its own settings page.
+    local manager = appdock and appdock.dapp_manager
+    if manager and manager.showChoicePage and manager:showChoicePage(title, options, on_pick) then return end
     local ok, Dialogs = pcall(require, "appdock_dialogs")
     local ButtonDialog = ok and Dialogs.ButtonDialog or require("ui/widget/buttondialog")
     local dialog
     local rows = {}
     for _, option in ipairs(options) do
-        rows[#rows + 1] = { { text = option.text, callback = function()
+        rows[#rows + 1] = { { radio = true, checked = option.checked == true, text = option.text, callback = function()
             UIManager:close(dialog)
             on_pick(option.id)
         end } }
@@ -229,6 +236,21 @@ function Features.settingsRows(appdock, context)
                 rebuild()
             end },
     }
+    do
+        local okr, ReadStats = pcall(require, "appdock_readstats")
+        if okr and ReadStats then
+            local current = ReadStats.mode(appdock)
+            rows[#rows + 1] = { section = t("sec_home"), title = t("stats_title"), icon = "reading",
+                subtitle = t("stats_sub", t("stats_" .. current)), show_state = false,
+                callback = function()
+                    local options = {}
+                    for _, id in ipairs(ReadStats.MODES) do
+                        options[#options + 1] = { id = id, text = t("stats_" .. id), checked = id == current }
+                    end
+                    choiceDialog(appdock, t("pick_stats"), options, function(id) ReadStats.setMode(appdock, id); rebuild() end)
+                end }
+        end
+    end
     if not Pet then return rows end
 
     local pet = Pet.config(appdock)
@@ -245,14 +267,14 @@ function Features.settingsRows(appdock, context)
             subtitle = t("pet_species_sub", Pet.t(appdock, pet.species)), show_state = false,
             callback = function()
                 local options = {}
-                for _, id in ipairs(Pet.SPECIES) do options[#options + 1] = { id = id, text = Pet.t(appdock, id) } end
+                for _, id in ipairs(Pet.SPECIES) do options[#options + 1] = { id = id, text = Pet.t(appdock, id), checked = id == pet.species } end
                 choiceDialog(appdock, t("pick_species"), options, function(id) Pet.setSpecies(appdock, id); rebuild() end)
             end }
         rows[#rows + 1] = { section = t("sec_pet"), title = t("pet_place_title"), icon = "bookmark",
             subtitle = t("place_" .. pet.place), show_state = false,
             callback = function()
                 local options = {}
-                for _, id in ipairs(Pet.PLACES) do options[#options + 1] = { id = id, text = t("place_" .. id) } end
+                for _, id in ipairs(Pet.PLACES) do options[#options + 1] = { id = id, text = t("place_" .. id), checked = id == pet.place } end
                 choiceDialog(appdock, t("pick_place"), options, function(id) Pet.setPlace(appdock, id); rebuild() end)
             end }
         rows[#rows + 1] = { section = t("sec_pet"), title = t("pet_name_title"), icon = "bookmark",
@@ -454,7 +476,7 @@ local function scaledCover(file, w, h)
     end)
     Features._covers[key] = result
     Features._cover_order[#Features._cover_order + 1] = key
-    while #Features._cover_order > 16 do freeCover(table.remove(Features._cover_order, 1)) end
+    while #Features._cover_order > 40 do freeCover(table.remove(Features._cover_order, 1)) end
     return result or nil
 end
 
@@ -475,7 +497,7 @@ local function scaledImageFile(path, w, h)
     end)
     Features._covers[key] = result
     Features._cover_order[#Features._cover_order + 1] = key
-    while #Features._cover_order > 16 do freeCover(table.remove(Features._cover_order, 1)) end
+    while #Features._cover_order > 40 do freeCover(table.remove(Features._cover_order, 1)) end
     return result or nil
 end
 
@@ -496,9 +518,18 @@ function ShelfView:init()
     local margin = scale(22)
     self.book_w = math.max(scale(64), math.min(scale(96), math.floor((self.width - 2 * margin - 3 * scale(12)) / 4)))
     self.book_h = math.floor(self.book_w * 1.45)
-    self.columns = 6
+    self.columns = 30
     self.data = Features.shelfData(self.columns)
     self.margin = margin
+    -- The book the "Continue reading" button opens: the open one, else the latest.
+    self.current = nil
+    local rs_ok, ReadStats = pcall(require, "appdock_readstats")
+    if rs_ok and ReadStats and ReadStats.currentBook then
+        local ok, book = pcall(ReadStats.currentBook, self.appdock)
+        if ok then self.current = book end
+    end
+    if not self.current and self.data.recent[1] then self.current = self.data.recent[1] end
+    self.pets, self.frame, self.speaker = {}, 0, 1
 end
 
 local function drawBook(bb, x, y, w, h, book, title_cache, appdock)
@@ -542,7 +573,18 @@ local function drawBook(bb, x, y, w, h, book, title_cache, appdock)
             local top = y + math.max(scale(10), math.floor((h - shown * line_h) / 2))
             for i = 1, shown do
                 local text = lines[i]
-                if i == shown and #lines > shown then text = text:sub(1, math.max(1, #text - 2)) .. "…" end
+                local cut = i == shown and #lines > shown
+                local function too_wide(str)
+                    local tw = 0
+                    pcall(function() tw = RenderText:sizeUtf8Text(0, w * 4, face, str, true, true).x end)
+                    return tw > max_w
+                end
+                while #text > 1 and too_wide(cut and (text .. "…") or text) do
+                    text = text:sub(1, -2)
+                    while #text > 0 and text:byte(-1) >= 0x80 do text = text:sub(1, -2) end
+                    cut = true
+                end
+                if cut then text = text .. "…" end
                 local text_w = 0
                 pcall(function() text_w = RenderText:sizeUtf8Text(0, w, face, text, true, true).x end)
                 local tx = x + scale(6) + math.max(0, math.floor((w - scale(6) - text_w) / 2))
@@ -580,57 +622,129 @@ function ShelfView:paintTo(bb, x, y)
     fill(bb, case_x + case_w - scale(10), case_y, scale(10), case_h, wood)
     fill(bb, case_x, case_y, case_w, scale(10), wood_light)
 
-    local rows = {
-        { label = Features.t(self.appdock, "shelf_recent"), books = self.data.recent },
-        { label = Features.t(self.appdock, "shelf_featured"), books = self.data.featured },
-    }
-    local row_h = math.floor((case_h - scale(10)) / 2)
+    local inner_h = case_h - scale(10)
+    local left, right = case_x + scale(22), case_x + case_w - scale(22)
+    -- As many planks as fit, so tall screens do not look empty.
+    local n_rows = math.max(2, math.min(6, math.floor(inner_h / (self.book_h + scale(52)))))
+    local row_h = math.floor(inner_h / n_rows)
+    local book_h = math.min(self.book_h, row_h - scale(48))
+    local book_w = math.floor(book_h / 1.45)
+    local gap = scale(10)
+    local pet_size = math.min(scale(58), row_h - scale(40))
+    -- Upper half of the planks: recently read; lower half: featured.
+    local first_featured = math.ceil(n_rows / 2) + 1
+    local queues = { { books = self.data.recent, next = 1 }, { books = self.data.featured, next = 1 } }
     local label_face = Font:getFace("cfont", scale(12))
     local text_ok, RenderText = pcall(require, "ui/rendertext")
+    local spine_colors = {
+        { 120, 60, 55 }, { 55, 85, 110 }, { 90, 110, 65 }, { 150, 115, 60 },
+        { 85, 60, 105 }, { 60, 95, 95 }, { 140, 85, 70 },
+    }
+    self.pets = {}
     local any = false
-    for row_index, row in ipairs(rows) do
+    for row_index = 1, n_rows do
+        local section = row_index < first_featured and 1 or 2
         local row_top = case_y + scale(10) + (row_index - 1) * row_h
         local plank_y = row_top + row_h - scale(12)
         fill(bb, case_x, plank_y, case_w, scale(12), wood)
         fill(bb, case_x, plank_y, case_w, scale(3), wood_light)
         fill(bb, case_x, plank_y + scale(12), case_w, scale(2), wood_dark)
-        if text_ok then
-            pcall(RenderText.renderUtf8Text, RenderText, bb, case_x + scale(18), row_top + scale(16), label_face, row.label, true, false, rgb(240, 225, 200))
+        if text_ok and (row_index == 1 or row_index == first_featured) then
+            pcall(RenderText.renderUtf8Text, RenderText, bb, case_x + scale(18), row_top + scale(16), label_face,
+                Features.t(self.appdock, section == 1 and "shelf_recent" or "shelf_featured"), true, false, rgb(240, 225, 200))
         end
-        local avail_h = row_h - scale(12) - scale(30) - scale(6)
-        local book_h = math.min(self.book_h, avail_h)
-        local book_w = math.floor(book_h / 1.45)
-        local gap = scale(10)
-        local left, right = case_x + scale(22), case_x + case_w - scale(22)
         local book_y = plank_y - scale(5) - book_h
-        local cursor = left
-        for index, book in ipairs(row.books) do
-            if cursor + book_w > right then break end
+        -- Every other plank keeps a gap for a reading pet, alternating sides.
+        local pet_x, pet_w = nil, pet_size + scale(20)
+        if row_index % 2 == 1 or n_rows <= 3 then
+            pet_x = (#self.pets % 2 == 0) and (right - pet_w) or left
+        end
+        local cursor = (pet_x == left) and (left + pet_w) or left
+        local limit = (pet_x and pet_x ~= left) and pet_x or right
+        local queue = queues[section]
+        while queue.books[queue.next] and cursor + book_w <= limit do
+            local book = queue.books[queue.next]
             drawBook(bb, cursor, book_y, book_w, book_h, book, self._title_cache, self.appdock)
             self.slots[#self.slots + 1] = { x = cursor, y = book_y, w = book_w, h = book_h, file = book.file }
             any = true
-            cursor = cursor + book_w + gap
+            queue.next = queue.next + 1
+            -- A wider breathing space after every second book.
+            cursor = cursor + book_w + (queue.next % 2 == 1 and scale(30) or gap)
         end
         -- Decorative spines fill the rest of the plank so it looks stocked.
         local seed = row_index * 7
-        local spine_colors = {
-            { 120, 60, 55 }, { 55, 85, 110 }, { 90, 110, 65 }, { 150, 115, 60 },
-            { 85, 60, 105 }, { 60, 95, 95 }, { 140, 85, 70 },
-        }
-        while cursor + scale(14) <= right do
+        -- Spines stand in small groups with empty space between them.
+        local group, group_size = 0, 2 + row_index % 3
+        while cursor + scale(12) <= limit do
             seed = seed + 1
             local sw = scale(12) + (seed * 5) % scale(10)
-            local sh = math.floor(book_h * (0.62 + ((seed * 13) % 30) / 100))
-            if cursor + sw > right then break end
+            local sh = math.floor(book_h * (0.66 + ((seed * 13) % 34) / 100))
+            if cursor + sw > limit then break end
             local c = spine_colors[seed % #spine_colors + 1]
             fill(bb, cursor, plank_y - scale(5) - sh, sw, sh, rgb(c[1], c[2], c[3]))
             frame(bb, cursor, plank_y - scale(5) - sh, sw, sh, 1, rgb(40, 28, 20))
             fill(bb, cursor + 2, plank_y - scale(5) - sh + scale(8), sw - 4, scale(2), rgb(225, 205, 150))
             cursor = cursor + sw + scale(2)
+            group = group + 1
+            if group >= group_size then
+                cursor = cursor + scale(16) + (seed * 11) % scale(22)
+                group, group_size = 0, 2 + seed % 4
+            end
+        end
+        if pet_x then
+            self.pets[#self.pets + 1] = {
+                x = pet_x + scale(10), y = plank_y - pet_size, size = pet_size,
+                left_side = pet_x == left, row_top = row_top,
+            }
         end
     end
+    self:_paintPets(bb, x, width)
+    self:_scheduleAnimation()
     -- Floor strip under the case, with the pet standing next to it.
     fill(bb, x, case_y + case_h, width, scale(8), wood_dark)
+    -- "Continue reading" button under the case (left of the pet).
+    self.continue_rect = nil
+    local current = self.current
+    if current and current.file and text_ok then
+        local bw = math.min(width - margin - scale(180), scale(330))
+        local bh = scale(40)
+        local bx, by = x + margin, case_y + case_h + scale(14)
+        if bw > scale(150) and by + bh <= y + height then
+            fill(bb, bx, by, bw, bh, wood_dark)
+            frame(bb, bx, by, bw, bh, 1, rgb(0, 0, 0))
+            local progress = math.max(0, math.min(1, tonumber(current.progress) or 0))
+            fill(bb, bx + 2, by + bh - scale(5), bw - 4, scale(3), rgb(120, 90, 62))
+            fill(bb, bx + 2, by + bh - scale(5), math.floor((bw - 4) * progress), scale(3), rgb(240, 225, 200))
+            local white = Blitbuffer.COLOR_WHITE
+            local head_face = Font:getFace("cfont", scale(12))
+            local title_face = Font:getFace("smallinfofont", scale(11))
+            pcall(RenderText.renderUtf8Text, RenderText, bb, bx + scale(12), by + scale(16), head_face,
+                Features.t(self.appdock, "shelf_continue") .. "  ›", true, true, white)
+            local percent = progress > 0 and (math.floor(progress * 100 + 0.5) .. " %") or ""
+            local pct_w = 0
+            if percent ~= "" then
+                pcall(function() pct_w = RenderText:sizeUtf8Text(0, bw, title_face, percent, true, false).x end)
+                pcall(RenderText.renderUtf8Text, RenderText, bb, bx + bw - scale(12) - pct_w, by + scale(16), head_face,
+                    percent, true, true, white)
+            end
+            local text = tostring(current.title or "")
+            local max_w = bw - scale(24) - pct_w - scale(8)
+            local function width_of(str)
+                local w = 0
+                pcall(function() w = RenderText:sizeUtf8Text(0, max_w * 2, title_face, str, true, false).x end)
+                return w
+            end
+            while #text > 3 and width_of(text) > max_w do
+                text = text:sub(1, #text - 2)
+                -- do not cut inside a UTF-8 sequence
+                while #text > 0 and text:byte(#text) >= 0x80 and text:byte(#text) < 0xC0 do text = text:sub(1, #text - 1) end
+                if width_of(text .. "…") <= max_w then text = text .. "…" break end
+            end
+            pcall(RenderText.renderUtf8Text, RenderText, bb, bx + scale(12), by + scale(31), title_face, text, true, false,
+                rgb(225, 205, 160))
+            self.continue_rect = { x = bx, y = by, w = bw, h = bh }
+        end
+    end
     if not any and text_ok then
         local face = Font:getFace("smallinfofont", scale(12))
         local message = Features.t(self.appdock, "shelf_empty")
@@ -638,9 +752,85 @@ function ShelfView:paintTo(bb, x, y)
     end
 end
 
+local PET_LINES = {
+    en = { "Just one more page …", "Psst, it is getting exciting!", "What are we reading today?",
+        "I love this shelf.", "A bookmark? Never needed one.", "Read with me?" },
+    de = { "Nur noch eine Seite …", "Psst, gerade wird's spannend!", "Was lesen wir heute?",
+        "Ich mag dieses Regal.", "Lesezeichen? Brauch ich nicht.", "Liest du mit?" },
+}
+local ANIMATION_SECONDS = 4
+
+function ShelfView:_paintPets(bb, x, width)
+    local ok, Pet = pcall(require, "appdock_pet")
+    if not ok or not self.pets[1] then return end
+    local lines = PET_LINES[self.appdock.settings.language == "de" and "de" or "en"]
+    local mine, mine_index = "cat", 1
+    pcall(function() mine = Pet.config(self.appdock).species end)
+    for i, name in ipairs(Pet.SPECIES) do if name == mine then mine_index = i end end
+    local speaker = (self.speaker - 1) % #self.pets + 1
+    for i, pet in ipairs(self.pets) do
+        local species = Pet.SPECIES[(mine_index + i - 2) % #Pet.SPECIES + 1]
+        local bob = (self.frame + i) % 2 == 0 and 0 or scale(2)
+        pcall(Pet.paintSprite, bb, pet.x, pet.y - bob, pet.size, species, "happy", "adult")
+        -- A small open book in the paws; the turning page flips each frame.
+        local bw, bh = math.floor(pet.size * .66), math.floor(pet.size * .24)
+        local bx, by = pet.x + math.floor((pet.size - bw) / 2), pet.y + pet.size - bh
+        fill(bb, bx, by, bw, bh, rgb(120, 60, 55))
+        fill(bb, bx + scale(2), by, bw - scale(4), bh - scale(3), rgb(250, 244, 230))
+        fill(bb, bx + math.floor(bw / 2), by, math.max(1, scale(1)), bh, rgb(60, 40, 30))
+        local page_x = (self.frame + i) % 2 == 0 and (bx + math.floor(bw * .55)) or (bx + math.floor(bw * .2))
+        fill(bb, page_x, by - scale(4), math.floor(bw * .22), scale(6), rgb(250, 244, 230))
+        if i == speaker then
+            local text = lines[(self.speaker - 1) % #lines + 1]
+            local ok_rt, RenderText = pcall(require, "ui/rendertext")
+            if ok_rt then
+                local face = Font:getFace("smallinfofont", 11)
+                local tw = 0
+                pcall(function() tw = RenderText:sizeUtf8Text(0, width, face, text, true, false).x end)
+                local w, h = tw + scale(16), scale(24)
+                local left = pet.left_side and pet.x or (pet.x + pet.size - w)
+                left = math.max(x + scale(24), math.min(left, x + width - scale(24) - w))
+                local top = math.max(pet.row_top + scale(2), pet.y - h - scale(8))
+                fill(bb, left, top, w, h, rgb(255, 255, 255))
+                frame(bb, left, top, w, h, math.max(1, scale(1)), rgb(40, 28, 20))
+                fill(bb, pet.x + math.floor(pet.size / 2), top + h, scale(6), scale(5), rgb(255, 255, 255))
+                pcall(RenderText.renderUtf8Text, RenderText, bb, left + scale(8), top + scale(17), face, text, true, false, rgb(0, 0, 0))
+            end
+        end
+    end
+end
+
+-- One slow timer; it ends by itself when the shelf is not on screen.
+function ShelfView:_scheduleAnimation()
+    if self._ticking or not self.pets[1] or self.appdock.settings.power_saving then return end
+    self._ticking = true
+    UIManager:scheduleIn(ANIMATION_SECONDS, function()
+        self._ticking = false
+        local home = self.home
+        if not home or not home.shelf_view or home._shelf_widget ~= self
+            or UIManager:getTopmostVisibleWidget() ~= home then return end
+        self.frame = self.frame + 1
+        if self.frame % 2 == 0 then self.speaker = self.speaker + 1 end
+        UIManager:setDirty(home, "ui", self.dimen)
+    end)
+end
+
 function ShelfView:onTapShelf(_, gesture_event)
     local pos = gesture_event and gesture_event.pos
     if not pos then return false end
+    for i, pet in ipairs(self.pets or {}) do
+        if pos.x >= pet.x and pos.x < pet.x + pet.size and pos.y >= pet.y and pos.y < pet.y + pet.size then
+            self.speaker = self.speaker + #self.pets
+            while (self.speaker - 1) % #self.pets + 1 ~= i do self.speaker = self.speaker + 1 end
+            UIManager:setDirty(self.home, "ui", self.dimen)
+            return true
+        end
+    end
+    local cr = self.continue_rect
+    if cr and self.current and pos.x >= cr.x and pos.x < cr.x + cr.w and pos.y >= cr.y and pos.y < cr.y + cr.h then
+        Features.openBook(self.appdock, self.home, self.current.file)
+        return true
+    end
     for _, slot in ipairs(self.slots or {}) do
         if pos.x >= slot.x and pos.x < slot.x + slot.w and pos.y >= slot.y and pos.y < slot.y + slot.h + scale(6) then
             Features.openBook(self.appdock, self.home, slot.file)
@@ -652,9 +842,9 @@ end
 
 function Features.openBook(appdock, home, file)
     if not fileExists(file) then return false end
-    local function open_in_koreader()
-        local ok, ReaderUI = pcall(require, "apps/reader/readerui")
-        if ok and ReaderUI and ReaderUI.showReader then ReaderUI:showReader(file) end
+    local function no_engine()
+        local ok, InfoMessage = pcall(require, "ui/widget/infomessage")
+        if ok then UIManager:show(InfoMessage:new{ text = "Dieses Format wird von DReader nicht unterstützt." }) end
     end
     -- DReader first (epub/html/htm/xhtml); anything else, or no DReader
     -- installed, falls back to KOReader's own reader.
@@ -666,8 +856,7 @@ function Features.openBook(appdock, home, file)
             return true
         end
     end
-    if home then UIManager:close(home) end
-    UIManager:nextTick(open_in_koreader)
+    UIManager:nextTick(no_engine)
     return true
 end
 
@@ -675,6 +864,27 @@ end
 --- the page dots and swipes.
 function Features.buildShelf(home, width, height)
     return ShelfView:new{ appdock = home.appdock, home = home, width = width, height = height }
+end
+
+--- Exports for the home screen cards (appdock_readstats.lua).
+Features.percentFinished = percentFinished
+
+--- Title and authors from KOReader's book info cache (may be nil).
+function Features.bookMeta(file)
+    local ok, title, authors = pcall(function()
+        local BookInfoManager = require("bookinfomanager")
+        local info = BookInfoManager:getBookInfo(file, false)
+        if info then return info.title, info.authors end
+    end)
+    if ok then return title, authors end
+    return nil
+end
+
+--- A cover scaled into w x h: from the book itself, else from an image file.
+function Features.coverFor(file, w, h, image_path)
+    local bb = scaledCover(file, w, h)
+    if not bb and image_path then bb = scaledImageFile(image_path, w, h) end
+    return bb
 end
 
 return Features
