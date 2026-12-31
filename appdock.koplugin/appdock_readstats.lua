@@ -213,11 +213,6 @@ end
 
 local ShelfGlow = InputContainer:extend{ appdock = nil, home = nil, width = 0, height = 0 }
 
-local GLOW_LEVELS = {
-    Blitbuffer.COLOR_GRAY_9, Blitbuffer.COLOR_GRAY_B, Blitbuffer.COLOR_GRAY_D,
-    Blitbuffer.COLOR_GRAY_E,
-}
-
 function ShelfGlow:init()
     self.dimen = Geom:new{ w = self.width, h = self.height }
     -- A little wider than what is drawn, so the tap target is easy to hit.
@@ -226,28 +221,102 @@ end
 
 function ShelfGlow:getSize() return self.dimen end
 
+local function ink(r, g, b)
+    return require("appdock_color").make(r, g, b)
+end
+local function box(bb, x, y, w, h, c)
+    require("appdock_color").paintRect(bb, x, y, w, h, c)
+end
+
+-- A red pixel bookmark hanging out of the left edge, with a little book on it.
 function ShelfGlow:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
-    local w, h = self.width, self.height
-    local band = scale(4)
-    local strips = #GLOW_LEVELS
-    local strip_w = math.max(2, math.floor(w / strips / 2))
-    for top = 0, h - 1, band do
-        local t = (top + band / 2) / h
-        local strength = math.sin(math.pi * t) -- strongest in the middle, fades to the top and bottom
-        local lit = math.floor(strength * strips + 0.5)
-        for index = 1, math.min(lit, strips) do
-            -- inner strips are lighter; strip 1 sits at the very edge (darkest)
-            local level = GLOW_LEVELS[index + (strips - lit)]
-            if level then
-                bb:paintRect(x + (index - 1) * strip_w, y + top, strip_w, math.min(band, h - top), level)
-            end
-        end
+    local u = math.max(2, scale(2))
+    local w, h = math.floor(self.width / u), 26
+    local top = y + math.floor((self.height - h * u) / 2)
+    local function r(gx, gy, gw, gh, c) box(bb, x + gx * u, top + gy * u, gw * u, gh * u, c) end
+    for row = 0, h - 1 do
+        -- swallow-tail notch at the free end
+        local notch = math.max(0, 5 - math.floor(math.abs(row - (h - 1) / 2) / 1.5))
+        r(0, row, w - notch, 1, ink(60, 20, 20))
+        if row > 0 and row < h - 1 then r(0, row, w - notch - 1, 1, ink(188, 52, 48)) end
     end
+    r(1, 8, 6, 10, ink(255, 244, 214)); r(2, 9, 1, 8, ink(188, 52, 48)); r(4, 11, 2, 1, ink(60, 20, 20)); r(4, 13, 2, 1, ink(60, 20, 20))
 end
 
 function ShelfGlow:onTapGlow()
     return ReadStats.openShelf(self.home, self.appdock)
+end
+
+---------------------------------------------------------------------------
+-- One-time hint: the reading pet points at the shelf until it was visited.
+---------------------------------------------------------------------------
+
+local ShelfHint = InputContainer:extend{ appdock = nil, home = nil, width = 0, height = 0, enabled = false }
+
+function ShelfHint:init()
+    self.dimen = Geom:new{ w = self.width, h = self.height }
+    self.ges_events = { TapHint = { GestureRange:new{ ges = "tap", range = self.dimen } } }
+end
+
+function ShelfHint:getSize() return self.dimen end
+function ShelfHint:paintTo() end -- drawn by painter(), which sits on top
+
+function ShelfHint:painter()
+    local hint = self
+    local painter = require("ui/widget/widget"):new{ dimen = Geom:new{ w = self.width, h = self.height } }
+    function painter:paintTo(bb, x, y)
+        hint.dimen.x, hint.dimen.y = x, y
+        local w, h, t = hint.width, hint.height, math.max(2, scale(3))
+        local dark, paper = ink(52, 40, 36), ink(255, 252, 240)
+        box(bb, x + t, y, w - 2 * t, h, dark); box(bb, x, y + t, w, h - 2 * t, dark)
+        box(bb, x + t, y + t, w - 2 * t, h - 2 * t, paper)
+        local size = math.min(scale(56), h - scale(16))
+        pcall(function()
+            local Pet = require("appdock_pet")
+            Pet.paintSprite(bb, x + scale(8), y + math.floor((h - size) / 2), size, Pet.config(hint.appdock).species, "happy", "adult")
+        end)
+        local de = hint.appdock.settings.language == "de"
+        local function line(str, ty, px, bold)
+            local label = require("ui/widget/textwidget"):new{ text = str, bold = bold, padding = 0,
+                face = require("ui/font"):getFace("smallinfofont", px), fgcolor = dark, max_width = w - size - scale(56) }
+            label:paintTo(bb, x + size + scale(18), ty)
+            label:free()
+        end
+        line(de and "‹ Wisch mal nach rechts," or "‹ Swipe right,", y + scale(10), 14, true)
+        line(de and "da stehen deine Bücher!" or "your books are there!", y + scale(32), 14, true)
+        if not hint.enabled then
+            line(de and "[ Aktivieren? Hier tippen ]" or "[ Turn it on? Tap here ]", y + scale(58), 13, true)
+        end
+        local close = require("ui/widget/textwidget"):new{ text = "✕", face = require("ui/font"):getFace("smallinfofont", 16), fgcolor = dark, padding = 0 }
+        close:paintTo(bb, x + w - scale(24), y + scale(8))
+        close:free()
+    end
+    return painter
+end
+
+function ShelfHint:onTapHint(_, ges)
+    local Features = require("appdock_features")
+    local shelf = Features.config(self.appdock).shelf
+    local close = ges and ges.pos and ges.pos.x > self.dimen.x + self.width - scale(40)
+        and ges.pos.y < self.dimen.y + scale(40)
+    if close then
+        shelf.hint_done = true
+        self.home:build()
+    else
+        if not shelf.enabled then Features.setShelfEnabled(self.appdock, true) end
+        self.home:_showPage(0)
+    end
+    if self.appdock._saveSettings then self.appdock:_saveSettings() end
+    UIManager:setDirty(self.home, "ui")
+    return true
+end
+
+function ReadStats.buildShelfHint(opts)
+    local shelf = Features.config(opts.appdock).shelf
+    if shelf.hint_done then return nil end
+    opts.enabled = shelf.enabled
+    return ShelfHint:new(opts)
 end
 
 function ReadStats.buildShelfGlow(opts)

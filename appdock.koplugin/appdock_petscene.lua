@@ -315,6 +315,54 @@ local INKS = {
     R = { 200, 72, 62 }, B = { 70, 112, 180 }, Y = { 242, 194, 78 }, N = { 52, 56, 110 },
 }
 
+-- A real wooden bookcase on a 30 x 40 pixel grid (same footprint as the old art).
+local WOOD, WOOD_HI, WOOD_LO, BACK, LINE = { 150, 92, 52 }, { 196, 134, 78 }, { 108, 62, 36 }, { 70, 42, 30 }, { 45, 26, 18 }
+local GOLD, PAGE = { 232, 190, 90 }, { 238, 226, 196 }
+local BOOKS = { { 164, 52, 48 }, { 48, 84, 128 }, { 62, 112, 74 }, { 190, 138, 56 }, { 112, 66, 108 }, { 44, 118, 120 }, { 205, 180, 140 } }
+
+local function paintBookcase(bb, x, bottom, p, colored)
+    local top = bottom - 40 * p
+    local function r(gx, gy, gw, gh, c)
+        Color.paintRect(bb, x + gx * p, top + gy * p, gw * p, gh * p, Color.make(c[1], c[2], c[3], colored), colored)
+    end
+    local function book(gx, floor_y, bw, bh, c)
+        local gy = floor_y - bh
+        r(gx, gy, bw, bh, LINE)
+        r(gx, gy + 1, bw - 1, bh - 1, BOOKS[c])
+        r(gx, gy + 2, bw - 1, 1, GOLD)
+        if bh > 7 then r(gx, floor_y - 3, bw - 1, 1, GOLD) end
+    end
+    -- crown molding, sides, plinth and feet
+    r(0, 2, 30, 1, LINE); r(0, 3, 30, 1, WOOD_HI); r(1, 4, 28, 1, WOOD)
+    r(1, 5, 28, 32, WOOD); r(1, 5, 1, 32, WOOD_HI); r(28, 5, 1, 32, WOOD_LO)
+    r(0, 37, 30, 1, WOOD_HI); r(0, 38, 30, 1, WOOD_LO); r(1, 39, 3, 1, LINE); r(26, 39, 3, 1, LINE)
+    for _, fy in ipairs({ 15, 26, 37 }) do
+        r(3, fy - 10, 24, 10, BACK)
+        r(3, fy - 10, 24, 1, LINE); r(3, fy - 10, 1, 10, LINE)
+        if fy < 37 then r(2, fy, 26, 1, WOOD_HI); r(3, fy + 1, 3, 1, WOOD_LO); r(10, fy + 1, 6, 1, WOOD_LO) end
+    end
+    -- top shelf: a row of books, one leaning, a small globe
+    book(4, 15, 3, 8, 1); book(7, 15, 2, 7, 4); book(9, 15, 3, 9, 2); book(12, 15, 2, 8, 7); book(14, 15, 3, 7, 3)
+    for i = 0, 6 do r(17 + math.floor((6 - i) / 2), 14 - i, 2, 1, BOOKS[5]) end
+    r(22, 9, 3, 1, { 90, 150, 190 }); r(21, 10, 5, 3, { 90, 150, 190 }); r(22, 13, 3, 1, { 90, 150, 190 })
+    r(22, 10, 2, 2, BOOKS[3]); r(23, 14, 1, 1, GOLD); r(22, 14, 3, 1, GOLD)
+    -- middle shelf: stacked books with page edges, then upright ones
+    for i, b in ipairs({ { 4, 10, 2 }, { 5, 8, 4 }, { 4, 9, 6 } }) do
+        local gy = 26 - i * 2
+        r(b[1], gy, b[2], 2, BOOKS[b[3]]); r(b[1] + b[2] - 1, gy, 1, 2, PAGE); r(b[1] + 2, gy, 1, 2, GOLD)
+    end
+    book(15, 26, 2, 9, 5); book(17, 26, 3, 8, 1); book(20, 26, 2, 7, 6); book(22, 26, 2, 9, 4); book(24, 26, 3, 8, 2)
+    -- bottom shelf: heavy volumes and a trailing plant
+    book(4, 37, 3, 9, 3); book(7, 37, 3, 9, 3); book(10, 37, 3, 9, 3); book(13, 37, 2, 7, 7); book(15, 37, 3, 8, 1)
+    r(20, 33, 6, 4, { 188, 100, 62 }); r(19, 32, 8, 1, { 214, 128, 82 })
+    local leaf, leaf2 = { 96, 160, 80 }, { 58, 112, 60 }
+    r(21, 29, 4, 3, leaf); r(19, 30, 2, 2, leaf2); r(25, 30, 2, 2, leaf); r(22, 28, 2, 1, leaf2)
+    r(26, 32, 1, 3, leaf2); r(25, 35, 1, 1, leaf); r(23, 30, 1, 2, leaf2)
+    -- on top: a plant and two lying books
+    r(3, 0, 3, 2, { 188, 100, 62 }); r(2, -2, 5, 2, leaf); r(4, -3, 2, 1, leaf2)
+    r(18, 0, 9, 2, BOOKS[2]); r(19, -1, 7, 1, BOOKS[4]); r(26, 0, 1, 2, PAGE)
+end
+
 local function paintArt(bb, art, x, y, cell, colored)
     for row, str in ipairs(art) do
         for col = 1, #str do
@@ -374,7 +422,8 @@ function Widget:paintTo(bb, x, y)
     local left, right = ART[place.left], ART[place.right]
     local sh = #ART.shelf * cell
     local sw = 15 * cell
-    paintArt(bb, left, ax, bottom - #left * cell, cell, colored)
+    if place.left == "shelf" then paintBookcase(bb, ax, bottom, max(1, floor(cell / 2)), colored)
+    else paintArt(bb, left, ax, bottom - #left * cell, cell, colored) end
     ax = ax + sw + S(4)
     local right_x = ax
     paintArt(bb, right, ax, bottom - #right * cell, cell, colored)

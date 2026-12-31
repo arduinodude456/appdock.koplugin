@@ -474,6 +474,16 @@ local function scaledCover(file, w, h)
             result = RenderImage:scaleBlitBuffer(info.cover_bb, sw, sh) or false
         end
     end)
+    if not result then
+        pcall(function()
+            local FMBookInfo = require("apps/filemanager/filemanagerbookinfo")
+            local src = FMBookInfo:getCoverImage(nil, file)
+            if not src then return end
+            local factor = math.min(w / src:getWidth(), h / src:getHeight())
+            result = require("ui/renderimage"):scaleBlitBuffer(src,
+                math.max(1, math.floor(src:getWidth() * factor)), math.max(1, math.floor(src:getHeight() * factor)), true) or false
+        end)
+    end
     Features._covers[key] = result
     Features._cover_order[#Features._cover_order + 1] = key
     while #Features._cover_order > 40 do freeCover(table.remove(Features._cover_order, 1)) end
@@ -505,6 +515,182 @@ local function hashShade(text)
     local sum = 0
     for index = 1, #text do sum = (sum * 31 + text:byte(index)) % 9973 end
     return sum
+end
+
+-- Pixel-art wood: a board with light top edge, shadow and grain dashes.
+local function board(bb, x, y, w, h, u, upright)
+    fill(bb, x, y, w, h, rgb(146, 96, 54))
+    local long, short = upright and h or w, upright and w or h
+    local function r(a, b, al, bl, c)
+        if upright then fill(bb, x + b, y + a, bl, al, c) else fill(bb, x + a, y + b, al, bl, c) end
+    end
+    r(0, 0, long, u, rgb(198, 142, 86))
+    r(0, short - u, long, u, rgb(92, 56, 32))
+    local i = 0
+    for a = u * 3, long - u * 9, u * 11 do
+        i = i + 1
+        local b = u * (1 + (i * 3) % math.max(1, math.floor(short / u) - 2))
+        r(a, b, u * (3 + i % 4), u, rgb(118, 74, 42))
+        if i % 5 == 0 then r(a + u * 6, b, u * 2, u, rgb(78, 46, 28)) end
+    end
+end
+
+local SPINES = { { 150, 52, 48 }, { 46, 80, 122 }, { 66, 108, 70 }, { 176, 126, 52 }, { 100, 62, 102 },
+    { 44, 108, 112 }, { 196, 172, 134 }, { 118, 66, 44 } }
+
+local function spine(bb, x, floor_y, w, h, seed, u)
+    local c = SPINES[seed % #SPINES + 1]
+    local y = floor_y - h
+    fill(bb, x, y, w, h, rgb(36, 22, 16))
+    fill(bb, x + u, y + u, w - 2 * u, h - u, rgb(c[1], c[2], c[3]))
+    fill(bb, x + u, y + u, u, h - u, rgb(math.min(255, c[1] + 45), math.min(255, c[2] + 45), math.min(255, c[3] + 45)))
+    local gold = rgb(232, 194, 100)
+    fill(bb, x + u, y + 3 * u, w - 2 * u, u, gold)
+    fill(bb, x + u, floor_y - 4 * u, w - 2 * u, u, gold)
+    if seed % 3 == 0 then fill(bb, x + u, y + 6 * u, w - 2 * u, 4 * u, rgb(238, 226, 196))
+    elseif seed % 3 == 1 then fill(bb, x + math.floor(w / 2) - u, y + math.floor(h / 2), 2 * u, 2 * u, gold) end
+end
+
+-- Things that stand between the books; each returns the width it used.
+local function decor(bb, kind, x, floor_y, u, room, max_h)
+    local function r(gx, gy, gw, gh, cr, cg, cb) fill(bb, x + gx * u, floor_y - gy * u, gw * u, gh * u, rgb(cr, cg, cb)) end
+    if kind == 0 and room >= 14 * u and max_h >= 18 * u then -- potted plant
+        r(3, 7, 8, 7, 188, 100, 62); r(2, 8, 10, 2, 214, 128, 82)
+        r(4, 14, 6, 6, 96, 160, 80); r(1, 12, 4, 4, 58, 112, 60); r(9, 13, 4, 4, 58, 112, 60); r(6, 17, 3, 3, 96, 160, 80)
+        return 14 * u
+    elseif kind == 1 and room >= 17 * u then -- lying stack
+        for i, b in ipairs({ { 0, 16, 2 }, { 1, 13, 4 }, { 2, 14, 1 } }) do
+            local c = SPINES[b[3]]
+            r(b[1], i * 4, b[2], 4, 36, 22, 16); r(b[1] + 1, i * 4 - 1, b[2] - 2, 2, c[1], c[2], c[3])
+            r(b[1] + b[2] - 3, i * 4 - 1, 2, 2, 238, 226, 196); r(b[1] + 3, i * 4 - 1, 1, 2, 232, 194, 100)
+        end
+        return 17 * u
+    elseif kind == 2 and room >= 9 * u and max_h >= 16 * u then -- candle
+        r(1, 2, 7, 2, 232, 194, 100); r(3, 10, 3, 8, 244, 236, 214); r(4, 11, 1, 1, 36, 22, 16)
+        r(3, 14, 3, 3, 255, 170, 50); r(4, 15, 1, 1, 255, 170, 50); r(4, 13, 1, 2, 255, 232, 120)
+        return 9 * u
+    elseif kind == 3 and room >= 14 * u then -- leaning book
+        local steps = math.min(12, math.floor(max_h / (u * 2)))
+        for i = 0, steps - 1 do
+            local gx = math.floor((steps - 1 - i) * .6)
+            r(gx, i * 2 + 2, 5, 2, 36, 22, 16); r(gx + 1, i * 2 + 2, 3, 2, 150, 52, 48)
+            if i == 2 or i == steps - 3 then r(gx + 1, i * 2 + 2, 3, 1, 232, 194, 100) end
+        end
+        return 14 * u
+    elseif kind == 4 and room >= 18 * u and max_h >= 20 * u then -- black cat behind a stack
+        r(1, 3, 15, 3, 48, 84, 128); r(2, 6, 13, 3, 190, 138, 56); r(1, 9, 14, 3, 164, 52, 48)
+        r(12, 9, 2, 3, 238, 226, 196)
+        r(5, 16, 8, 7, 34, 28, 40); r(5, 19, 2, 3, 34, 28, 40); r(11, 19, 2, 3, 34, 28, 40)
+        r(6, 14, 2, 2, 250, 220, 80); r(10, 14, 2, 2, 250, 220, 80); r(4, 10, 2, 2, 34, 28, 40); r(12, 10, 2, 2, 34, 28, 40)
+        r(16, 11, 2, 8, 34, 28, 40)
+        return 18 * u
+    elseif kind == 5 and room >= 11 * u and max_h >= 16 * u then -- dragon egg on a stand
+        r(2, 2, 7, 2, 108, 62, 36); r(2, 9, 7, 7, 150, 52, 74); r(3, 12, 5, 3, 150, 52, 74); r(4, 14, 3, 3, 150, 52, 74)
+        r(3, 7, 2, 2, 232, 194, 100); r(6, 9, 2, 1, 232, 194, 100); r(4, 11, 1, 1, 232, 194, 100)
+        return 11 * u
+    elseif kind == 6 and room >= 11 * u and max_h >= 16 * u then -- goblet
+        r(2, 2, 7, 2, 196, 148, 60); r(5, 7, 1, 5, 232, 194, 100); r(3, 9, 5, 2, 232, 194, 100)
+        r(2, 15, 7, 6, 232, 194, 100); r(3, 14, 2, 4, 255, 232, 150); r(5, 12, 1, 2, 160, 40, 60)
+        return 11 * u
+    end
+    return 0
+end
+
+-- A spine with the title running up it (text drawn flat, then turned).
+local function titledSpine(bb, x, floor_y, w, h, book, seed)
+    local c = SPINES[seed % #SPINES + 1]
+    local y = floor_y - h
+    local face_color = rgb(c[1], c[2], c[3])
+    fill(bb, x, y, w, h, rgb(36, 22, 16))
+    fill(bb, x + 2, y + 2, w - 4, h - 2, face_color)
+    fill(bb, x + 2, y + scale(5), w - 4, scale(2), rgb(232, 194, 100))
+    fill(bb, x + 2, floor_y - scale(7), w - 4, scale(2), rgb(232, 194, 100))
+    pcall(function()
+        local len, thick = h - scale(18), w - 4
+        local tmp = Blitbuffer.new(len, thick, bb:getType())
+        Color.paintRect(tmp, 0, 0, len, thick, face_color, COLORED)
+        local label = require("ui/widget/textwidget"):new{ text = tostring(book.title), padding = 0,
+            face = Font:getFace("cfont", 11), fgcolor = Blitbuffer.COLOR_WHITE, max_width = len }
+        label:paintTo(tmp, 0, math.max(0, math.floor((thick - label:getSize().h) / 2)))
+        label:free()
+        local turned = tmp:rotatedCopy(90)
+        bb:blitFrom(turned, x + 2, y + scale(9), 0, 0, turned:getWidth(), turned:getHeight())
+        turned:free()
+        tmp:free()
+    end)
+end
+
+-- A spine resting against the book to its left: top at x, foot pushed out.
+local function leaningSpine(bb, x, floor_y, w, h, lean, seed, u)
+    local c = SPINES[seed % #SPINES + 1]
+    local n = math.max(2, math.floor(h / u))
+    for k = 0, n - 1 do
+        local sx = x + lean - math.floor(lean * k / (n - 1))
+        local sy = floor_y - (k + 1) * u
+        fill(bb, sx, sy, w, u, rgb(36, 22, 16))
+        if k < n - 1 then
+            local band = k == 3 or k == n - 4
+            fill(bb, sx + u, sy, w - 2 * u, u, band and rgb(232, 194, 100) or rgb(c[1], c[2], c[3]))
+        end
+    end
+end
+
+local function libraryBooks()
+    local out = {}
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    local dir = G_reader_settings and G_reader_settings:readSetting("home_dir")
+    if not ok or type(dir) ~= "string" then return out end
+    local function scan(path, depth)
+        if #out >= 200 or lfs.attributes(path, "mode") ~= "directory" then return end
+        for name in lfs.dir(path) do
+            if name:sub(1, 1) ~= "." and #out < 200 then
+                local full = path .. "/" .. name
+                local ext = name:lower():match("%.([a-z0-9]+)$")
+                if lfs.attributes(full, "mode") == "directory" then
+                    if depth < 2 then scan(full, depth + 1) end
+                elseif ext and ({ epub = 1, pdf = 1, mobi = 1, azw3 = 1, fb2 = 1, cbz = 1, djvu = 1 })[ext] then
+                    out[#out + 1] = { file = full, title = (name:gsub("%.[^.]+$", "")) }
+                end
+            end
+        end
+    end
+    pcall(scan, dir, 0)
+    table.sort(out, function(a, b) return a.title:lower() < b.title:lower() end)
+    return out
+end
+
+local TABS = { { "recent", "Zuletzt", "Recent" }, { "series", "Serien", "Series" }, { "unread", "Ungelesen", "Unread" } }
+
+local function tabBooks(tab, data)
+    if tab == "recent" then
+        local out, seen = {}, {}
+        for _, list in ipairs({ data.recent, data.featured }) do
+            for _, b in ipairs(list) do if not seen[b.file] then seen[b.file] = true; out[#out + 1] = b end end
+        end
+        return out
+    end
+    local out = {}
+    if tab == "unread" then
+        local ok, DocSettings = pcall(require, "docsettings")
+        for _, b in ipairs(libraryBooks()) do
+            if not (ok and DocSettings:hasSidecarFile(b.file)) then out[#out + 1] = b end
+        end
+        return out
+    end
+    local ok, Info = pcall(require, "bookinfomanager")
+    for _, b in ipairs(libraryBooks()) do
+        local got, info = pcall(function() return ok and Info:getBookInfo(b.file, false) end)
+        if got and info and info.series then
+            b.series, b.index = info.series, tonumber(info.series_index) or 0
+            out[#out + 1] = b
+        end
+    end
+    table.sort(out, function(a, b) if a.series ~= b.series then return a.series < b.series end return a.index < b.index end)
+    return out
+end
+
+function Features.hasCover(book, w, h)
+    return (scaledCover(book.file, w, h) or (book.cover and scaledImageFile(book.cover, w, h))) ~= nil
 end
 
 local ShelfView = InputContainer:extend{
@@ -606,149 +792,171 @@ function ShelfView:paintTo(bb, x, y)
     self.dimen.x, self.dimen.y = x, y
     local range = self.ges_events.TapShelf[1].range
     range.x, range.y, range.w, range.h = x, y, self.width, self.height
-    self.slots = {}
+    self.slots, self.tab_rects, self.pets, self.continue_rect = {}, {}, {}, nil
     self._title_cache = self._title_cache or {}
     COLORED = Color.isColor()
-
     local width, height, margin = self.width, self.height, self.margin
-    local wood_dark, wood, wood_light = rgb(92, 62, 38), rgb(139, 98, 62), rgb(176, 132, 88)
-    local back = rgb(70, 48, 30)
-    -- Case: back panel and side walls.
+    local u = math.max(2, scale(3))
+    local de = self.appdock.settings.language == "de"
+    local dark, paper, gold = rgb(36, 22, 16), rgb(255, 248, 230), rgb(232, 194, 100)
+    local function text(str, tx, ty, size, max_w, color)
+        local label = require("ui/widget/textwidget"):new{ text = str, padding = 0, bold = true,
+            face = Font:getFace("smallinfofont", size), fgcolor = color, max_width = max_w }
+        label:paintTo(bb, tx, ty)
+        local w = label:getSize().w
+        label:free()
+        return w
+    end
+    -- Wall with a quiet pixel wallpaper.
     fill(bb, x, y, width, height, rgb(232, 224, 210))
+    for wy = y + u * 3, y + height - u * 3, u * 9 do
+        for wx = x + u * 3 + (math.floor((wy - y) / (u * 9)) % 2) * u * 5, x + width - u * 3, u * 10 do
+            fill(bb, wx, wy, u, u, rgb(208, 194, 172))
+        end
+    end
     local case_x, case_w = x + margin - scale(10), width - 2 * margin + scale(20)
-    local case_y, case_h = y + scale(34), height - scale(34) - scale(60)
-    fill(bb, case_x, case_y, case_w, case_h, back)
-    fill(bb, case_x, case_y, scale(10), case_h, wood)
-    fill(bb, case_x + case_w - scale(10), case_y, scale(10), case_h, wood)
-    fill(bb, case_x, case_y, case_w, scale(10), wood_light)
-
+    -- The current book, large.
+    local hero_y, hero_h = y + scale(10), 0
+    local current = self.current
+    if current and current.file then
+        hero_h = scale(122)
+        fill(bb, case_x, hero_y, case_w, hero_h, dark)
+        fill(bb, case_x + u, hero_y + u, case_w - 2 * u, hero_h - 2 * u, paper)
+        local ch = hero_h - 4 * u
+        local cw = math.floor(ch / 1.45)
+        drawBook(bb, case_x + 2 * u, hero_y + 2 * u, cw, ch, { file = current.file, title = current.title, cover = current.cover },
+            self._title_cache, self.appdock)
+        local tx = case_x + cw + 6 * u
+        local tw = case_x + case_w - tx - 4 * u
+        text(de and "Aktuelles Buch" or "Current book", tx, hero_y + scale(12), 12, tw, rgb(150, 92, 52))
+        text(tostring(current.title or ""), tx, hero_y + scale(34), 17, tw, dark)
+        local progress = math.max(0, math.min(1, tonumber(current.progress) or 0))
+        local by = hero_y + hero_h - scale(38)
+        fill(bb, tx, by, tw, scale(12), dark)
+        fill(bb, tx + u, by + u, tw - 2 * u, scale(12) - 2 * u, rgb(220, 205, 175))
+        fill(bb, tx + u, by + u, math.floor((tw - 2 * u) * progress), scale(12) - 2 * u, rgb(188, 52, 48))
+        text(math.floor(progress * 100 + .5) .. " %  ›", tx, by + scale(16), 12, tw, dark)
+        self.continue_rect = { x = case_x, y = hero_y, w = case_w, h = hero_h }
+    end
+    -- Tabs
+    local tab = Features.tab or "recent"
+    local tab_y, tab_h = hero_y + hero_h + scale(8), scale(30)
+    local tab_w = math.floor(case_w / #TABS)
+    for i, t in ipairs(TABS) do
+        local tx, on = case_x + (i - 1) * tab_w, t[1] == tab
+        fill(bb, tx + u, tab_y, tab_w - 2 * u, tab_h, dark)
+        fill(bb, tx + 2 * u, tab_y + u, tab_w - 4 * u, tab_h - u, on and rgb(188, 52, 48) or gold)
+        text(de and t[2] or t[3], tx + 4 * u, tab_y + scale(7), 13, tab_w - 8 * u, on and paper or dark)
+        self.tab_rects[#self.tab_rects + 1] = { x = tx, y = tab_y, w = tab_w, h = tab_h, id = t[1] }
+    end
+    local case_y = tab_y + tab_h + u * 6
+    local case_h = y + height - case_y - scale(22)
+    -- Back panel of vertical boards.
+    fill(bb, case_x, case_y, case_w, case_h, rgb(74, 48, 32))
+    for bx = case_x + u * 14, case_x + case_w - u * 4, u * 14 do fill(bb, bx, case_y, u, case_h, rgb(54, 34, 22)) end
+    board(bb, case_x, case_y, scale(12), case_h, u, true)
+    board(bb, case_x + case_w - scale(12), case_y, scale(12), case_h, u, true)
+    -- Crown moulding, stepped outwards.
+    board(bb, case_x - u, case_y - u * 2, case_w + 2 * u, scale(10) + u * 2, u)
+    board(bb, case_x - u * 3, case_y - u * 5, case_w + 6 * u, u * 3, u)
+    fill(bb, case_x - u * 3, case_y - u * 6, case_w + 6 * u, u, rgb(36, 22, 16))
+    self._books = self._books or {}
+    self._books[tab] = self._books[tab] or tabBooks(tab, self.data)
+    local books = self._books[tab]
     local inner_h = case_h - scale(10)
-    local left, right = case_x + scale(22), case_x + case_w - scale(22)
-    -- As many planks as fit, so tall screens do not look empty.
-    local n_rows = math.max(2, math.min(6, math.floor(inner_h / (self.book_h + scale(52)))))
+    local left, right = case_x + scale(18), case_x + case_w - scale(18)
+    local n_rows = math.max(1, math.min(6, math.floor(inner_h / (self.book_h + scale(30)))))
     local row_h = math.floor(inner_h / n_rows)
-    local book_h = math.min(self.book_h, row_h - scale(48))
+    local book_h = math.min(self.book_h, row_h - scale(26))
     local book_w = math.floor(book_h / 1.45)
-    local gap = scale(10)
-    local pet_size = math.min(scale(58), row_h - scale(40))
-    -- Upper half of the planks: recently read; lower half: featured.
-    local first_featured = math.ceil(n_rows / 2) + 1
-    local queues = { { books = self.data.recent, next = 1 }, { books = self.data.featured, next = 1 } }
-    local label_face = Font:getFace("cfont", scale(12))
-    local text_ok, RenderText = pcall(require, "ui/rendertext")
-    local spine_colors = {
-        { 120, 60, 55 }, { 55, 85, 110 }, { 90, 110, 65 }, { 150, 115, 60 },
-        { 85, 60, 105 }, { 60, 95, 95 }, { 140, 85, 70 },
-    }
-    self.pets = {}
-    local any = false
+    -- Only books with a real cover face the reader (two per board); all the
+    -- others stand as titled spines.
+    local covered, titled = {}, {}
+    for _, book in ipairs(books) do
+        if #covered < 2 * n_rows and Features.hasCover(book, book_w, book_h) then covered[#covered + 1] = book
+        else titled[#titled + 1] = book end
+    end
+    local spines_each = math.ceil(#titled / n_rows)
+    local next_cover, next_title = 1, 1
+    -- before which group of books each cover stands, different on every board
+    local SPOTS = { { 1, 3 }, { 0, 2 }, { 2, 3 }, { 1, 1 } }
     for row_index = 1, n_rows do
-        local section = row_index < first_featured and 1 or 2
         local row_top = case_y + scale(10) + (row_index - 1) * row_h
         local plank_y = row_top + row_h - scale(12)
-        fill(bb, case_x, plank_y, case_w, scale(12), wood)
-        fill(bb, case_x, plank_y, case_w, scale(3), wood_light)
-        fill(bb, case_x, plank_y + scale(12), case_w, scale(2), wood_dark)
-        if text_ok and (row_index == 1 or row_index == first_featured) then
-            pcall(RenderText.renderUtf8Text, RenderText, bb, case_x + scale(18), row_top + scale(16), label_face,
-                Features.t(self.appdock, section == 1 and "shelf_recent" or "shelf_featured"), true, false, rgb(240, 225, 200))
+        fill(bb, case_x + scale(12), row_top, case_w - scale(24), u * 2, rgb(42, 26, 18))
+        board(bb, case_x + scale(12), plank_y, case_w - scale(24), scale(12), u)
+        local right = right
+        local pet_size = math.min(scale(58), row_h - scale(40))
+        if row_index % 2 == 1 then
+            right = right - pet_size - scale(10)
+            self.pets[#self.pets + 1] = { x = right + scale(10), y = plank_y - pet_size, size = pet_size,
+                left_side = false, row_top = row_top }
         end
-        local book_y = plank_y - scale(5) - book_h
-        -- Every other plank keeps a gap for a reading pet, alternating sides.
-        local pet_x, pet_w = nil, pet_size + scale(20)
-        if row_index % 2 == 1 or n_rows <= 3 then
-            pet_x = (#self.pets % 2 == 0) and (right - pet_w) or left
+        local spots = SPOTS[(row_index - 1) % #SPOTS + 1]
+        local mine = {}
+        for _ = 1, 2 do
+            if covered[next_cover] then mine[#mine + 1] = covered[next_cover]; next_cover = next_cover + 1 end
         end
-        local cursor = (pet_x == left) and (left + pet_w) or left
-        local limit = (pet_x and pet_x ~= left) and pet_x or right
-        local queue = queues[section]
-        while queue.books[queue.next] and cursor + book_w <= limit do
-            local book = queue.books[queue.next]
-            drawBook(bb, cursor, book_y, book_w, book_h, book, self._title_cache, self.appdock)
-            self.slots[#self.slots + 1] = { x = cursor, y = book_y, w = book_w, h = book_h, file = book.file }
-            any = true
-            queue.next = queue.next + 1
-            -- A wider breathing space after every second book.
-            cursor = cursor + book_w + (queue.next % 2 == 1 and scale(30) or gap)
+        local cursor, placed_cover, titles = left + (row_index * 3 % 4) * u * 2, 0, 0
+        local seed, group, decorated = row_index * 7, 0, false
+        local function cover()
+            placed_cover = placed_cover + 1
+            local book = mine[placed_cover]
+            cursor = cursor + u
+            fill(bb, cursor + u * 2, plank_y - book_h + u, book_w, book_h - u, rgb(42, 26, 18))
+            drawBook(bb, cursor, plank_y - book_h, book_w, book_h, book, self._title_cache, self.appdock)
+            self.slots[#self.slots + 1] = { x = cursor, y = plank_y - book_h, w = book_w, h = book_h, file = book.file }
+            cursor = cursor + book_w + u * 3
         end
-        -- Decorative spines fill the rest of the plank so it looks stocked.
-        local seed = row_index * 7
-        -- Spines stand in small groups with empty space between them.
-        local group, group_size = 0, 2 + row_index % 3
-        while cursor + scale(12) <= limit do
-            seed = seed + 1
-            local sw = scale(12) + (seed * 5) % scale(10)
-            local sh = math.floor(book_h * (0.66 + ((seed * 13) % 34) / 100))
-            if cursor + sw > limit then break end
-            local c = spine_colors[seed % #spine_colors + 1]
-            fill(bb, cursor, plank_y - scale(5) - sh, sw, sh, rgb(c[1], c[2], c[3]))
-            frame(bb, cursor, plank_y - scale(5) - sh, sw, sh, 1, rgb(40, 28, 20))
-            fill(bb, cursor + 2, plank_y - scale(5) - sh + scale(8), sw - 4, scale(2), rgb(225, 205, 150))
-            cursor = cursor + sw + scale(2)
+        while group < 12 do
+            while mine[placed_cover + 1] and spots[placed_cover + 1] <= group do cover() end
+            -- keep room for the covers still to come
+            local limit = right - (#mine - placed_cover) * (book_w + u * 4)
+            if cursor + u * 5 > limit then break end
+            while titled[next_title] and titles < spines_each and cursor + scale(22) <= limit do
+                local sh = math.floor(book_h * (0.84 + (next_title * 7 % 16) / 100))
+                titledSpine(bb, cursor, plank_y, scale(22), sh, titled[next_title], next_title)
+                self.slots[#self.slots + 1] = { x = cursor, y = plank_y - sh, w = scale(22), h = sh, file = titled[next_title].file }
+                cursor, next_title, titles = cursor + scale(22), next_title + 1, titles + 1
+                if titles % 3 == 0 then break end
+            end
+            local standing = 0
+            for _ = 1, 2 + (row_index + group) % 3 do
+                seed = seed + 1
+                local sw = u * (5 + (seed * 5) % 4)
+                if cursor + sw > limit then break end
+                standing = math.floor(book_h * (0.62 + ((seed * 13) % 34) / 100) / u) * u
+                spine(bb, cursor, plank_y, sw, standing, seed, u)
+                cursor = cursor + sw
+            end
+            -- now and then one or two books slump against their neighbour
+            if standing > 0 and (row_index + group) % 2 == 0 then
+                for _ = 1, 1 + (seed % 3 == 0 and 1 or 0) do
+                    seed = seed + 1
+                    local sw, sh = u * 5, math.floor(standing * .9)
+                    local lean = math.floor(sh * .28)
+                    if cursor + sw + lean > limit then break end
+                    leaningSpine(bb, cursor, plank_y, sw, sh, lean, seed, u)
+                    cursor = cursor + sw
+                    standing = sh
+                end
+                cursor = cursor + math.floor(standing * .28)
+            end
             group = group + 1
-            if group >= group_size then
-                cursor = cursor + scale(16) + (seed * 11) % scale(22)
-                group, group_size = 0, 2 + seed % 4
+            cursor = cursor + u * (3 + seed % 5)
+            if not decorated and group == 1 + row_index % 2 then
+                local used = decor(bb, ({ 4, 0, 2 })[(row_index - 1) % 3 + 1], cursor, plank_y, u,
+                    right - (#mine - placed_cover) * (book_w + u * 4) - cursor, book_h)
+                if used > 0 then cursor, decorated = cursor + used + u * 4, true end
             end
         end
-        if pet_x then
-            self.pets[#self.pets + 1] = {
-                x = pet_x + scale(10), y = plank_y - pet_size, size = pet_size,
-                left_side = pet_x == left, row_top = row_top,
-            }
-        end
+        while mine[placed_cover + 1] and cursor + book_w <= right do cover() end
     end
     self:_paintPets(bb, x, width)
     self:_scheduleAnimation()
-    -- Floor strip under the case, with the pet standing next to it.
-    fill(bb, x, case_y + case_h, width, scale(8), wood_dark)
-    -- "Continue reading" button under the case (left of the pet).
-    self.continue_rect = nil
-    local current = self.current
-    if current and current.file and text_ok then
-        local bw = math.min(width - margin - scale(180), scale(330))
-        local bh = scale(40)
-        local bx, by = x + margin, case_y + case_h + scale(14)
-        if bw > scale(150) and by + bh <= y + height then
-            fill(bb, bx, by, bw, bh, wood_dark)
-            frame(bb, bx, by, bw, bh, 1, rgb(0, 0, 0))
-            local progress = math.max(0, math.min(1, tonumber(current.progress) or 0))
-            fill(bb, bx + 2, by + bh - scale(5), bw - 4, scale(3), rgb(120, 90, 62))
-            fill(bb, bx + 2, by + bh - scale(5), math.floor((bw - 4) * progress), scale(3), rgb(240, 225, 200))
-            local white = Blitbuffer.COLOR_WHITE
-            local head_face = Font:getFace("cfont", scale(12))
-            local title_face = Font:getFace("smallinfofont", scale(11))
-            pcall(RenderText.renderUtf8Text, RenderText, bb, bx + scale(12), by + scale(16), head_face,
-                Features.t(self.appdock, "shelf_continue") .. "  ›", true, true, white)
-            local percent = progress > 0 and (math.floor(progress * 100 + 0.5) .. " %") or ""
-            local pct_w = 0
-            if percent ~= "" then
-                pcall(function() pct_w = RenderText:sizeUtf8Text(0, bw, title_face, percent, true, false).x end)
-                pcall(RenderText.renderUtf8Text, RenderText, bb, bx + bw - scale(12) - pct_w, by + scale(16), head_face,
-                    percent, true, true, white)
-            end
-            local text = tostring(current.title or "")
-            local max_w = bw - scale(24) - pct_w - scale(8)
-            local function width_of(str)
-                local w = 0
-                pcall(function() w = RenderText:sizeUtf8Text(0, max_w * 2, title_face, str, true, false).x end)
-                return w
-            end
-            while #text > 3 and width_of(text) > max_w do
-                text = text:sub(1, #text - 2)
-                -- do not cut inside a UTF-8 sequence
-                while #text > 0 and text:byte(#text) >= 0x80 and text:byte(#text) < 0xC0 do text = text:sub(1, #text - 1) end
-                if width_of(text .. "…") <= max_w then text = text .. "…" break end
-            end
-            pcall(RenderText.renderUtf8Text, RenderText, bb, bx + scale(12), by + scale(31), title_face, text, true, false,
-                rgb(225, 205, 160))
-            self.continue_rect = { x = bx, y = by, w = bw, h = bh }
-        end
-    end
-    if not any and text_ok then
-        local face = Font:getFace("smallinfofont", scale(12))
-        local message = Features.t(self.appdock, "shelf_empty")
-        pcall(RenderText.renderUtf8Text, RenderText, bb, x + margin, case_y + case_h + scale(28), face, message, true, false, rgb(85, 85, 85))
+    board(bb, case_x - u * 2, case_y + case_h, case_w + 4 * u, scale(9), u)
+    if #books == 0 then
+        text(de and "Hier steht noch nichts." or "Nothing here yet.", left, case_y + scale(24), 14, right - left, paper)
     end
 end
 
@@ -823,6 +1031,13 @@ function ShelfView:onTapShelf(_, gesture_event)
             self.speaker = self.speaker + #self.pets
             while (self.speaker - 1) % #self.pets + 1 ~= i do self.speaker = self.speaker + 1 end
             UIManager:setDirty(self.home, "ui", self.dimen)
+            return true
+        end
+    end
+    for _, t in ipairs(self.tab_rects or {}) do
+        if pos.x >= t.x and pos.x < t.x + t.w and pos.y >= t.y and pos.y < t.y + t.h then
+            Features.tab = t.id
+            UIManager:setDirty(self.home, "ui")
             return true
         end
     end

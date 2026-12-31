@@ -1196,7 +1196,17 @@ function PageDots:paintTo(bb, x, y)
     self._centers = {}
     local active_ink = Screen:isColorEnabled() and PALETTE.on_primary_container or PALETTE.on_surface
     for index = 1, count do
-        if index == self.page then
+        if index == 1 and (self.offset or 0) == 1 then
+            local u = math.max(1, scale(2))
+            local bx, by = cursor - 2 * u, center_y - 4 * u
+            local c = index == self.page and active_ink or LINE
+            bb:paintRect(bx, by, 3 * u, 8 * u, c)
+            bb:paintRect(bx + 4 * u, by + u, 2 * u, 7 * u, c)
+            bb:paintRect(bx + 7 * u, by, 3 * u, 8 * u, c)
+            bb:paintRect(bx - u, by + 8 * u, 12 * u, u, c)
+            self._centers[index] = bx + 5 * u
+            cursor = cursor + (index == self.page and active_w or diameter) + gap
+        elseif index == self.page then
             paintBadgeCircle(bb, cursor + radius, center_y, radius, active_ink)
             paintBadgeCircle(bb, cursor + active_w - radius - 1, center_y, radius, active_ink)
             bb:paintRect(cursor + radius, center_y - radius, active_w - 2 * radius - 1, 2 * radius + 1, active_ink)
@@ -1602,6 +1612,13 @@ function AppDockHomeScreen:_showPage(page)
     if shelf and page < 1 then
         if self.shelf_view then return false end
         self.shelf_view = true
+        if Features and Features.isShelfEnabled(self.appdock) then
+            local cfg = Features.config(self.appdock).shelf
+            if not cfg.hint_done then
+                cfg.hint_done = true
+                if self.appdock._saveSettings then self.appdock:_saveSettings() end
+            end
+        end
         self:build()
         UIManager:setDirty(self, "ui")
         return true
@@ -2711,6 +2728,21 @@ function AppDockHomeScreen:build()
         if ok and glow then
             glow.overlap_offset = { 0, glow_y }
             table.insert(dashboard, glow)
+        end
+    end
+    if not tabbed and ReadStats and Features and self.page == 1 and not self.edit_mode then
+        local ok, hint = pcall(ReadStats.buildShelfHint, {
+            appdock = self.appdock, home = self, width = math.min(width - scale(48), scale(330)), height = scale(86),
+        })
+        if ok and hint then
+            local offset = { scale(26), card_y + math.floor((dock_y - card_y) / 2) - scale(43) }
+            hint.overlap_offset = offset
+            local painter = hint:painter()
+            painter.overlap_offset = offset
+            -- first child gets the tap before the app tiles, last child paints on top
+            table.insert(dashboard, 1, hint)
+            self._slide_range = { self._slide_range[1] + 1, self._slide_range[2] + 1 }
+            table.insert(dashboard, painter)
         end
     end
     self:_appendBrightnessIndicator(dashboard)

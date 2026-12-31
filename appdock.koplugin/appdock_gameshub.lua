@@ -74,6 +74,7 @@ function View:collect()
         if x ~= y then return x > y end
         return tostring(a.title):lower() < tostring(b.title):lower()
     end)
+    table.insert(games, 1, { id = "builtin:inkdash", title = "Ink Dash (2P)", builtin = true })
     self.games = games
 end
 
@@ -617,6 +618,7 @@ end
 
 -- Long press on a game: its numbers, favorite and its chat channel.
 function View:details(app)
+    if app.builtin then return self:play(app) end
     local id = gameId(app)
     local t = Stats.data().totals[id]
     local ButtonDialog = require("appdock_dialogs").ButtonDialog
@@ -651,6 +653,7 @@ function View:turn(d)
 end
 
 function View:play(app)
+    if app.builtin then require("appdock_inkdash").open(self.appdock); return end
     UIManager:close(self)
     UIManager:nextTick(function() self.appdock:launchApp(app, self.home) end)
 end

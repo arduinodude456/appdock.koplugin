@@ -287,7 +287,7 @@ local SetupScreen = InputContainer:extend{
 
 local PAGE_ORDER = {
     "welcome", "copy", "user", "pin", "account", "recovery", "search", "legal",
-    "appearance", "device", "extras", "inkui", "quickhelp", "gameshub", "store", "keyboard", "wiki", "done",
+    "appearance", "shelf", "device", "extras", "inkui", "quickhelp", "gameshub", "store", "keyboard", "wiki", "done",
 }
 Setup.PAGE_ORDER = PAGE_ORDER
 
@@ -319,6 +319,7 @@ function SetupScreen:init()
         sleepscreen = settings.sleepscreen_enabled == true,
         power_saving = settings.power_saving == true,
         want_wiki = false,
+        shelf = true,
     }
     self.account_name = ""
     self.username = settings.lockscreen and settings.lockscreen.profile_name or ""
@@ -797,6 +798,37 @@ function SetupScreen:_page_device()
         { label = self:t("next"), fn = function() self:goNext() end })
 end
 
+function SetupScreen:_page_shelf()
+    local c, y = self.c, self.top
+    local de = self.lang == "de"
+    y = y + self:_text(de and "Dein Bücherregal" or "Your bookshelf", y, 22, c.ink, false, "center") + px(8)
+    y = y + self:_para(de and "Deine Bücher wohnen links vom Homescreen. Wisch nach rechts."
+        or "Your books live left of the home screen. Swipe right.", y, 12, c.muted) + px(14)
+    -- pixel preview: two planks full of books
+    local w = math.min(self.cw, px(220))
+    local x, u = self.cx + math.floor((self.cw - w) / 2), math.max(2, px(3))
+    local Color = require("appdock_color")
+    local function r(rx, ry, rw, rh, red, g, b) self:_box(rx, ry, rw, rh, { fill = Color.make(red, g, b), radius = 0 }) end
+    local colors = { { 164, 52, 48 }, { 48, 84, 128 }, { 62, 112, 74 }, { 190, 138, 56 }, { 112, 66, 108 } }
+    r(x, y, w, px(130), 146, 96, 54)
+    r(x + 2 * u, y + 2 * u, w - 4 * u, px(130) - 4 * u, 74, 48, 32)
+    for row = 1, 2 do
+        local floor_y, bx, i = y + row * px(62), x + 4 * u, row
+        while bx + 6 * u < x + w - 4 * u do
+            local bh, k = px(34) + (i * 7) % 5 * u, colors[i % #colors + 1]
+            r(bx, floor_y - bh, 4 * u, bh, k[1], k[2], k[3])
+            r(bx, floor_y - bh + 2 * u, 4 * u, u, 232, 194, 100)
+            bx, i = bx + (i % 4 == 0 and 8 or 5) * u, i + 1
+        end
+        r(x, floor_y, w, 2 * u, 198, 142, 86)
+    end
+    y = y + px(144)
+    self:_row(y, { label = de and "Regal aktivieren" or "Enable shelf", checked = self.choice.shelf,
+        fn = function() self.choice.shelf = not self.choice.shelf; self:refresh() end })
+    self:_footer({ label = self:t("back"), fn = function() self:goBack() end },
+        { label = self:t("next"), fn = function() self:goNext() end })
+end
+
 function SetupScreen:_page_extras()
     local c = self.c
     local y = self.top
@@ -1208,6 +1240,8 @@ end
 function SetupScreen:finish()
     if self._finished then return end
     self._finished = true
+    local features = safeRequire("appdock_features")
+    if features then features.config(self.appdock).shelf.enabled = self.choice.shelf == true end
     self:apply()
     local appdock, want_wiki = self.appdock, self.choice.want_wiki
     local on_done, lang, restart = self.on_done, self.lang, self.needs_restart

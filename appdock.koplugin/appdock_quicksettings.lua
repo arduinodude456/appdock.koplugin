@@ -58,6 +58,8 @@ local QuickTile = InputContainer:extend{
     circle_diameter = nil,
 }
 
+local paintInk -- liquid fill while dragging
+
 local BrightnessSlider = InputContainer:extend{
     sheet = nil,
     width = nil,
@@ -749,6 +751,41 @@ function NotificationRow:onTapNotification()
     return true
 end
 
+-- Pixel ink inside the pill: a wavy front that bulges against the drag
+-- direction, with drops running ahead. `amp` is the wave height.
+paintInk = function(bb, x, y, w, h, fill, phase, amp, push)
+    local colored = Screen:isColorEnabled()
+    local ink, shine = solid(GC.fill), solid(GC.white)
+    local px = math.max(2, scale(4))
+    local r = h / 2
+    local function span(row)
+        local dy = math.abs(row + px / 2 - r)
+        local inset = math.ceil(r - math.sqrt(math.max(0, r * r - dy * dy)))
+        return inset, w - inset
+    end
+    for row = 0, h - 1, px do
+        local left, right = span(row)
+        local t = (row + px / 2 - r) / r
+        local edge = fill + amp * (math.sin(row / px * .7 + phase) + .5 * math.sin(row / px * 1.6 - phase * 1.7))
+            + push * (1 - t * t)
+        edge = math.min(right, math.floor(edge / px + .5) * px)
+        if fill > 0 and edge > left then
+            Color.paintRect(bb, x + left, y + row, edge - left, math.min(px, h - row), ink, colored)
+        end
+    end
+    if amp <= 0 then return end
+    for i = 1, 3 do
+        local dx = fill + push + amp + i * px * 3 + math.sin(phase + i * 2) * px * 2
+        local row = math.floor(h * (.2 + .2 * i) + math.cos(phase * 1.3 + i) * px * 2)
+        local size = px * (i == 1 and 2 or 1)
+        local _, right = span(row)
+        if dx + size < right then Color.paintRect(bb, x + math.floor(dx), y + row, size, size, ink, colored) end
+    end
+    if fill > h then -- glint on the surface
+        Color.paintRect(bb, x + math.floor(r), y + px * 2, math.floor((fill - h) * .5), px, shine, colored)
+    end
+end
+
 function BrightnessSlider:init()
     self.dimen = Geom:new{ w = self.width, h = self.height }
     self:build()
@@ -810,7 +847,8 @@ function BrightnessSlider:paintTo(bb, x, y)
             local gh = h + 2 * g
             Glass.drawShape(bb, x - g, y - g, w + 2 * g, gh, math.floor(gh / 2), GC.glass)
             if (self._fill_width or 0) > 0 then
-                Glass.drawShape(bb, x - g, y - g, w + 2 * g, gh, math.floor(gh / 2), GC.fill, self._fill_width + g)
+                paintInk(bb, x - g, y - g, w + 2 * g, gh, self._fill_width + g,
+                    self._phase or 0, scale(5), self._push or 0)
             end
             local e = self._icon_entry
             e.widget:paintTo(bb, x + e.x, y + e.y)
@@ -844,10 +882,18 @@ BrightnessSlider.onTapBrightness = BrightnessSlider._setFromGesture
 function BrightnessSlider:onPanBrightness(arg, ges_ev)
     self._grow = scale(7)
     self._last_grow = self._grow
+    self._settle_id = (self._settle_id or 0) + 1
+    self._phase = (self._phase or 0) + 1.1
+    local px = ges_ev and ges_ev.pos and ges_ev.pos.x
+    if px then
+        -- the ink lags behind the finger
+        self._push = math.max(-scale(14), math.min(scale(14), ((self._last_x or px) - px) * .6))
+        self._last_x = px
+    end
     return self:_setFromGesture(arg, ges_ev)
 end
 function BrightnessSlider:onPanReleaseBrightness(arg, ges_ev)
-    self._grow = 0
+    self._grow, self._push, self._last_x = 0, 0, nil
     local handled = self:_setFromGesture(arg, ges_ev)
     -- Shrink the grown pill back right away (last patch with the old size).
     if self.sheet and self.sheet._sliderRefresh then pcall(self.sheet._sliderRefresh, self.sheet, self) end
