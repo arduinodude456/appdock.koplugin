@@ -83,7 +83,47 @@ function Dash.step(p, cells, speed, dt)
     if p.x >= #cells - 4 then p.done = true end
 end
 
-local function rect(bb, x, y, w, h, c) Color.paintRect(bb, x, y, w, h, Color.make(c[1], c[2], c[3])) end
+-- Ordered dithering with the eight pure colors, which the fast E-Ink waveform
+-- can show. Each color is built once as a tile and then only copied.
+local BAYER = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 }
+local tiles = {}
+
+local function tile(bb, c)
+    local key = c[1] * 65536 + c[2] * 256 + c[3] + bb:getType() * 16777216
+    if tiles[key] then return tiles[key] end
+    local cell = max(1, floor(S(1)))
+    local size = cell * 4 * 16
+    local t = Blitbuffer.new(size, size, bb:getType())
+    for y = 0, size - 1, cell do
+        for x = 0, size - 1, cell do
+            local level = (BAYER[(floor(y / cell) % 4) * 4 + floor(x / cell) % 4 + 1] + .5) * 255 / 16
+            Color.paintRect(t, x, y, cell, cell, Color.make(c[1] > level and 255 or 0,
+                c[2] > level and 255 or 0, c[3] > level and 255 or 0))
+        end
+    end
+    tiles[key] = t
+    return t
+end
+
+local function rect(bb, x, y, w, h, c)
+    local x1, y1 = min(x + w, bb:getWidth()), min(y + h, bb:getHeight())
+    x, y = max(0, x), max(0, y)
+    if x1 <= x or y1 <= y then return end
+    local t = tile(bb, c)
+    local size = t:getWidth()
+    -- aligned to the screen, so the pattern does not shimmer while things move
+    local py = y
+    while py < y1 do
+        local ph = min(size - py % size, y1 - py)
+        local px = x
+        while px < x1 do
+            local pw = min(size - px % size, x1 - px)
+            bb:blitFrom(t, px, py, px % size, py % size, pw, ph)
+            px = px + pw
+        end
+        py = py + ph
+    end
+end
 local function text(bb, str, x, y, w, size, c)
     local t = TextWidget:new{ text = str, face = Font:getFace("smallinfofont", size), bold = true,
         fgcolor = Color.make(c[1], c[2], c[3]), max_width = w, padding = 0 }

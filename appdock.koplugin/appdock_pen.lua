@@ -61,6 +61,36 @@ function Editor:view()
     return floor((aw - dw) / 2), floor((ah - dh) / 2), dw, dh, fit, sw, sh
 end
 
+-- checkerboard frame: cheap and clean with the fast waveform
+local function dither(bb, x, y, w, h)
+    local c = max(3, S(3))
+    local function cell(px, py, odd) if odd % 2 == 0 then bb:paintRect(px, py, c, c, BLACK) else bb:paintRect(px, py, c, c, WHITE) end end
+    for i = 0, floor(w / c) do cell(x + i * c, y, i); cell(x + i * c, y + h, i + 1) end
+    for i = 0, floor(h / c) do cell(x, y + i * c, i); cell(x + w, y + i * c, i + 1) end
+end
+
+-- Show a dithered frame over the unchanged screen, refreshing only what moved.
+function Editor:preview(x, y, w, h)
+    local now = require("ui/time").now()
+    if self.last_preview and require("ui/time").to_s(now - self.last_preview) < .08 then return end
+    self.last_preview = now
+    self.base = self.base or Screen.bb:copy()
+    Screen.bb:blitFrom(self.base, 0, 0, 0, 0, self.dimen.w, self.dimen.h)
+    x, y = max(0, floor(x)), max(0, floor(y))
+    w, h = max(1, min(floor(w), self.dimen.w - x - S(4))), max(1, min(floor(h), self.dimen.h - y - S(4)))
+    dither(Screen.bb, x, y, w, h)
+    local old = self.shown or { x, y, x + w, y + h }
+    local l, t = min(old[1], x), min(old[2], y)
+    local r, b = max(old[3], x + w), max(old[4], y + h)
+    self.shown = { x, y, x + w, y + h }
+    UIManager:setDirty(nil, "a2", Geom:new{ x = l, y = t, w = r - l + S(6), h = b - t + S(6) })
+end
+
+function Editor:endPreview()
+    if self.base then self.base:free() end
+    self.base, self.shown, self.last_preview, self.shift = nil, nil, nil, nil
+end
+
 function Editor:paintTo(bb)
     local W, H, bar = self.dimen.w, self.dimen.h, S(56)
     bb:paintRect(0, 0, W, H, Blitbuffer.COLOR_LIGHT_GRAY)
@@ -68,16 +98,15 @@ function Editor:paintTo(bb)
     if fit == 1 then
         bb:blitFrom(self.image, ox, oy, self.vx, self.vy, dw, dh)
     else
-        local part = Blitbuffer.new(sw, sh, self.image:getType())
-        part:blitFrom(self.image, 0, 0, self.vx, self.vy, sw, sh)
-        local scaled = part:scale(dw, dh)
-        bb:blitFrom(scaled, ox, oy, 0, 0, dw, dh)
-        scaled:free()
-        part:free()
-    end
-    if self.frame then
-        local a, b = self.frame[1], self.frame[2]
-        bb:paintBorder(min(a.x, b.x), min(a.y, b.y), max(S(4), math.abs(a.x - b.x)), max(S(4), math.abs(a.y - b.y)), S(2), BLACK)
+        local key = table.concat({ self.vx, self.vy, sw, sh, dw, dh }, ":")
+        if key ~= self.cache_key then
+            if self.cache then self.cache:free() end
+            local part = Blitbuffer.new(sw, sh, self.image:getType())
+            part:blitFrom(self.image, 0, 0, self.vx, self.vy, sw, sh)
+            self.cache, self.cache_key = part:scale(dw, dh), key
+            part:free()
+        end
+        bb:blitFrom(self.cache, ox, oy, 0, 0, dw, dh)
     end
     local items = {
         { tx("Stift", "Pen"), "pen" }, { self.red and tx("Rot", "Red") or tx("Schwarz", "Black"), "color" },
@@ -118,7 +147,24 @@ function Editor:line(a, b)
     end
 end
 
+-- the same stroke on the visible screen, refreshing just its rectangle
+function Editor:inkScreen(a, b)
+    local _, _, _, _, fit = self:view()
+    local r = max(1, floor(max(1, floor(S(2))) * fit))
+    local color = self.red and Blitbuffer.ColorRGB32(220, 30, 40, 255) or BLACK
+    local n = max(1, floor(max(math.abs(b.x - a.x), math.abs(b.y - a.y)) / r))
+    for i = 0, n do
+        local x, y = floor(a.x + (b.x - a.x) * i / n) - r, floor(a.y + (b.y - a.y) * i / n) - r
+        if self.red then Screen.bb:paintRectRGB32(x, y, 2 * r, 2 * r, color)
+        else Screen.bb:paintRect(x, y, 2 * r, 2 * r, color) end
+    end
+    self.cache_key = nil
+    UIManager:setDirty(nil, "fast", Geom:new{ x = floor(min(a.x, b.x)) - r, y = floor(min(a.y, b.y)) - r,
+        w = floor(math.abs(a.x - b.x)) + 2 * r + 1, h = floor(math.abs(a.y - b.y)) + 2 * r + 1 })
+end
+
 function Editor:press(id)
+    self.cache_key = nil
     if id == "pen" or id == "move" or id == "crop" then self.tool = id
     elseif id == "color" then self.red = not self.red
     elseif id == "zoom" then self.zoom = self.zoom % 3 + 1
@@ -145,27 +191,32 @@ function Editor:gesture(g, ges)
         if self.tool == "pen" then
             if not self.stroke then self:remember(); self.stroke = true end
             self:line(self.last, cur)
+            self:inkScreen(self.last, cur)
             self.last = cur
-            UIManager:setDirty(self, "fast")
         elseif self.tool == "move" then
-            local _, _, _, _, fit = self:view()
-            self.vx = floor(self.vx - (cur.x - self.last.x) / fit)
-            self.vy = floor(self.vy - (cur.y - self.last.y) / fit)
-            self.last = cur
-            UIManager:setDirty(self, "fast")
+            -- only the dithered outline follows; the picture moves on release
+            local ox, oy, dw, dh = self:view()
+            self.shift = { cur.x - self.last.x, cur.y - self.last.y }
+            self:preview(ox + self.shift[1], oy + self.shift[2], dw, dh)
         else
             self.frame = { self.last, cur }
-            UIManager:setDirty(self, "fast")
+            self:preview(min(self.last.x, cur.x), min(self.last.y, cur.y),
+                math.abs(cur.x - self.last.x), math.abs(cur.y - self.last.y))
         end
     elseif g == "pan_release" or g == "hold_release" or g == "swipe" then
         -- a quick stroke may arrive as a swipe with only its end position
         if g == "swipe" and ges.end_pos and self.last and self.tool == "pen" then
             if not self.stroke then self:remember() end
             self:line(self.last, ges.end_pos)
+        elseif self.tool == "move" and self.last then
+            local _, _, _, _, fit = self:view()
+            local d = self.shift or (ges.end_pos and { ges.end_pos.x - self.last.x, ges.end_pos.y - self.last.y })
+            if d then self.vx, self.vy = floor(self.vx - d[1] / fit), floor(self.vy - d[2] / fit) end
         elseif self.frame then
             self:crop()
         end
-        self.last, self.frame, self.stroke = nil, nil, nil
+        self.last, self.frame, self.stroke, self.cache_key = nil, nil, nil, nil
+        self:endPreview()
         UIManager:setDirty(self, "ui")
     end
     return true
@@ -204,6 +255,8 @@ function Editor:onClose()
 end
 
 function Editor:onCloseWidget()
+    self:endPreview()
+    if self.cache then self.cache:free(); self.cache = nil end
     for _, b in ipairs(self.undo) do b:free() end
     if self.image then self.image:free(); self.image = nil end
 end
@@ -211,30 +264,31 @@ end
 ---------------------------------------------------------------- button and bubble ----
 local Pen = { installed = false, button = nil }
 
-local Button = Widget:extend{ toast = true, step = 1 }
+local Shape = require("appdock_inkhelp").shape
+
+-- draw "left edge" shapes mirrored onto the right edge
+local function mirrored(bb)
+    return { paintRect = function(_, x, y, w, h, c) bb:paintRect(Screen:getWidth() - x - w, y, w, h, c) end }
+end
+
+local function pencil(bb, cx, cy, R)
+    local u = max(2, floor(R / 10))
+    for i = -4, 3 do bb:paintRect(cx + i * u - u, cy - i * u - 2 * u, 3 * u, 3 * u, BLACK) end
+    bb:paintRect(cx - 6 * u, cy + 3 * u, 2 * u, 2 * u, BLACK)
+end
+
+local Button = Widget:extend{ toast = true, t = 0 }
 function Button:rect()
-    local r = S(30)
-    local offset = ({ r * 2, r, 0 })[self.step] or 0
-    return { x = Screen:getWidth() - 2 * r - S(8) + offset, y = floor(Screen:getHeight() * .45), w = 2 * r, h = 2 * r }
+    local m = Shape.metrics()
+    local w = floor(m.cxf + m.R + 8)
+    return { x = Screen:getWidth() - w, y = floor(Screen:getHeight() * .45) - m.H - 4, w = w, h = 2 * m.H + 8 }
 end
 function Button:getSize() local z = self:rect(); return Geom:new{ w = z.w, h = z.h } end
 function Button:paintTo(bb)
-    local z = self:rect()
-    local r = floor(z.w / 2)
-    local cx, cy = z.x + r, z.y + r
-    -- the ink drop stretches while it leaves the edge
-    if self.step < 3 then
-        local sw = Screen:getWidth()
-        bb:paintRect(cx, cy - floor(r / (self.step + 1)), max(0, sw - cx), floor(2 * r / (self.step + 1)), BLACK)
-    end
-    disc(bb, cx, cy, r, BLACK)
-    disc(bb, cx, cy, r - S(3), WHITE)
-    -- pixel pencil
-    local u = max(2, floor(r / 9))
-    for i = -4, 3 do bb:paintRect(cx + i * u - u, cy - i * u - 2 * u, 3 * u, 3 * u, BLACK) end
-    bb:paintRect(cx - 6 * u, cy + 3 * u, 2 * u, 2 * u, BLACK)
-    local back = cx + 3 * u
-    bb:paintRect(back, cy - 6 * u, 2 * u, u, BLACK)
+    local m, z = Shape.metrics(), self:rect()
+    local cy = z.y + floor(z.h / 2)
+    Shape.drawBlob(mirrored(bb), Shape.params(self.t, m), m, cy)
+    if self.t >= .97 then pencil(bb, Screen:getWidth() - floor(m.cxf), cy, m.R) end
 end
 
 local Bubble = InputContainer:extend{ anchor = nil }
@@ -242,20 +296,26 @@ function Bubble:init()
     self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
     self.ges_events = { Pick = { GestureRange:new{ ges = "tap", range = self.dimen } } }
     local a, w, h = self.anchor, S(230), S(52)
-    self.panel = { x = a.x - w - S(16), y = a.y - h, w = w, h = 3 * h }
+    self.panel = { x = a.x - w - S(12), y = a.y + floor(a.h / 2) - floor(1.5 * h), w = w, h = 3 * h }
     self.rows = {}
     for i, it in ipairs({ { "Screenshot", "shot" }, { "Scribble", "scribble" }, { tx("Teil-Screenshot", "Partial screenshot"), "part" } }) do
         self.rows[i] = { x = self.panel.x, y = self.panel.y + (i - 1) * h, w = w, h = h, title = it[1], id = it[2] }
     end
 end
 function Bubble:paintTo(bb)
-    local p = self.panel
-    box(bb, p.x - S(2), p.y - S(2), p.w + S(4), p.h + S(4))
-    for _, row in ipairs(self.rows) do
-        box(bb, row.x, row.y, row.w, row.h)
-        label(bb, row.title, row.x, row.y, row.w, row.h, 17, BLACK)
+    local p, b, tail = self.panel, max(3, S(3)), S(16)
+    local cy = self.anchor.y + floor(self.anchor.h / 2)
+    Shape.drawBlob(mirrored(bb), Shape.params(1, Shape.metrics()), Shape.metrics(), cy)
+    pencil(bb, Screen:getWidth() - floor(Shape.metrics().cxf), cy, Shape.metrics().R)
+    local right = p.x + p.w
+    for dy = -tail, tail do bb:paintRect(right - b, cy + dy, tail - math.abs(dy) + b + 1, 1, BLACK) end
+    bb:paintRoundedRect(p.x, p.y, p.w, p.h, BLACK, S(14))
+    bb:paintRoundedRect(p.x + b, p.y + b, p.w - 2 * b, p.h - 2 * b, WHITE, S(11))
+    for dy = -tail + b, tail - b do bb:paintRect(right - b - 1, cy + dy, tail - math.abs(dy) - b + 1, 1, WHITE) end
+    for i, row in ipairs(self.rows) do
+        if i > 1 then bb:paintRect(row.x + S(14), row.y, row.w - S(28), S(1), BLACK) end
+        label(bb, row.title, row.x, row.y, row.w, row.h, 18, BLACK)
     end
-    for i = 0, S(12) do bb:paintRect(p.x + p.w + i, self.anchor.y + floor(self.anchor.h / 2) - (S(12) - i), 1, 2 * (S(12) - i), BLACK) end
 end
 function Bubble:onPick(_, ges)
     local chosen
@@ -290,15 +350,25 @@ function Pen.show(seconds)
     if Pen.button then return end
     local button = Button:new{}
     Pen.button = button
-    local function frame(step)
+    local function present()
         if Pen.button ~= button then return end
-        button.step = step
-        local z = button:rect()
-        UIManager:setDirty("all", "fast", Geom:new{ x = Screen:getWidth() - S(140), y = z.y, w = S(140), h = z.h })
-        if step < 3 then UIManager:scheduleIn(.12, function() frame(step + 1) end) end
+        button.t = 1
+        UIManager:show(button, "fast", Geom:new(button:rect()))
     end
-    UIManager:show(button)
-    frame(1)
+    local ok_a, Anim = pcall(require, "appdock_anim")
+    local rect = button:rect()
+    local base = ok_a and Anim.enabled(Pen.appdock) and Anim.capture(rect)
+    if not base then return present() end
+    local m = Shape.metrics()
+    Anim.run{
+        region = rect, frames = 12, interval = 0.04, ease = function(t) return t end,
+        draw = function(bb, t)
+            Anim.blit(bb, base, base.x, base.y, rect)
+            Shape.drawBlob(mirrored(bb), Shape.params(t, m), m, rect.y + floor(rect.h / 2))
+        end,
+        done = present,
+        cleanup = function() Anim.free(base) end,
+    }
 end
 
 -- true = the gesture belonged to the pen button
@@ -314,15 +384,27 @@ function Pen.intercept(event)
         UIManager:show(Bubble:new{ anchor = anchor }, "ui")
         return true
     end
-    -- without a pen: swipe in from the right edge
-    if ges.ges == "swipe" and ges.direction == "west" and ges.pos.x > Screen:getWidth() - S(30) then
-        Pen.show(6)
+    -- without a pen: drag in from the right edge
+    local p, zone = ges.pos, Screen:getWidth() - S(72)
+    if ges.ges == "touch" then
+        Pen.start = p.x > zone and { x = p.x, y = p.y } or nil
+    elseif ges.ges == "pan" and Pen.start then
+        local dx = Pen.start.x - p.x
+        if dx >= S(30) and dx > math.abs(p.y - Pen.start.y) then
+            Pen.start = nil
+            Pen.show(8)
+            return true
+        end
+    elseif ges.ges == "swipe" and ges.direction == "west" and p.x > zone then
+        Pen.start = nil
+        Pen.show(8)
         return true
     end
     return false
 end
 
-function Pen.install()
+function Pen.install(appdock)
+    Pen.appdock = appdock or Pen.appdock
     if Pen.installed then return end
     Pen.installed = true
     local send = UIManager.sendEvent

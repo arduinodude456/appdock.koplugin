@@ -4,7 +4,7 @@ It exposes selected KOReader plugin menu actions as configurable app tiles.
 --]]--
 
 local MODULE_DIR = (debug.getinfo(1, "S").source:sub(2):match("(.*/)") or "")
-local APPDOCK_RELEASE = "10.0.8"
+local APPDOCK_RELEASE = "10.0.9"
 local AppDockRecovery
 local recovery_context
 do
@@ -227,7 +227,7 @@ local function normalizeYouTubeSettings(stored)
 end
 
 function AppDock:init()
-    pcall(function() require("appdock_pen").install() end)
+    pcall(function() require("appdock_pen").install(self) end)
     -- 9.11.0: slow-step profiler (appdock_perf.log in the KOReader data dir).
     pcall(function() require("appdock_prof").install() end)
     -- 9.14.0: force LuaJIT, keep the CPU off powersave, non-blocking Wi-Fi.

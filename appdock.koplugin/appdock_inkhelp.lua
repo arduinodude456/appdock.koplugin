@@ -207,6 +207,9 @@ local function drawBall(bb, m, cy)
     drawQuestion(bb, m, cy)
 end
 
+-- The pen button (appdock_pen) mirrors exactly this drop to the right edge.
+M.shape = { metrics = metrics, params = params, drawBlob = drawBlob }
+
 -- Persistent widget: ball, optionally with speech bubble -------------------------
 local InkHelp = InputContainer:extend{ name = "AppDockInkHelp" }
 
