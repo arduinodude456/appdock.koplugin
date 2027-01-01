@@ -17,7 +17,180 @@ end
 
 function AppDockManager:show(args)
     local manager = setmetatable(args, { __index = self })
-    manager:showDialog()
+    -- One app or group selected: its options. Otherwise the grid editor.
+    if manager.selected_app then return manager:showDialog() end
+    manager:showGrid()
+end
+
+local Device = require("device")
+local Screen = Device.screen
+local Blitbuffer = require("ffi/blitbuffer")
+local Geom = require("ui/geometry")
+local Font = require("ui/font")
+local GestureRange = require("ui/gesturerange")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local TextWidget = require("ui/widget/textwidget")
+local function S(v) return Screen:scaleBySize(v) end
+
+local Grid = InputContainer:extend{ manager = nil, tab = "apps", page = 1, covers_fullscreen = true }
+
+function Grid:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+    self.zones = {}
+    self.ges_events = {
+        Tap = { GestureRange:new{ ges = "tap", range = self.dimen } },
+        Swipe = { GestureRange:new{ ges = "swipe", range = self.dimen } },
+    }
+    if Device:hasKeys() then self.key_events = { Close = { { Device.input.group.Back } } } end
+end
+
+function Grid:items()
+    local appdock, list = self.manager.appdock, {}
+    if self.tab == "widgets" then
+        for _, w in ipairs({ { "clock", _("Clock in status bar") }, { "status", _("Reading stats card") },
+                { "reading_hint", _("Current book card") } }) do
+            list[#list + 1] = { title = w[2], on = appdock.settings.widgets[w[1]] == true,
+                toggle = function() appdock:toggleWidget(w[1]) end }
+        end
+        for _, w in ipairs(appdock:getStoreWidgets()) do
+            list[#list + 1] = { title = w.title, on = appdock:isStoreWidgetEnabled(w.widget_id),
+                toggle = function() appdock:toggleStoreWidget(w.widget_id) end }
+        end
+        return list
+    end
+    local catalog = appdock.getVisibleAppCatalog and appdock:getVisibleAppCatalog() or appdock:getAppCatalog()
+    for id, app in pairs(catalog) do
+        if id ~= "system:manage" then
+            list[#list + 1] = { title = app.title, app = app, on = appdock:isPinned(app.id),
+                toggle = function() appdock:togglePinned(app.id) end }
+        end
+    end
+    table.sort(list, function(a, b) return a.title:lower() < b.title:lower() end)
+    for _, app in ipairs(appdock:getPinnedApps()) do
+        if app.is_group then
+            table.insert(list, 1, { title = app.title, app = app, group = true, toggle = function()
+                self:onClose()
+                self.manager.selected_app = app
+                self.manager:showDialog()
+            end })
+        end
+    end
+    return list
+end
+
+local function label(bb, str, x, y, w, size, ink)
+    local t = TextWidget:new{ text = str, face = Font:getFace("smallinfofont", size), fgcolor = ink, max_width = w, padding = 0 }
+    t:paintTo(bb, x + math.floor((w - t:getSize().w) / 2), y - math.floor(t:getSize().h / 2))
+    t:free()
+end
+
+function Grid:box(bb, x, y, w, h, filled, str, action)
+    local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
+    bb:paintRect(x, y, w, h, filled and black or white)
+    bb:paintBorder(x, y, w, h, S(2), black)
+    label(bb, str, x, y + math.floor(h / 2), w, 16, filled and white or black)
+    self.zones[#self.zones + 1] = { x, y, w, h, action }
+end
+
+function Grid:paintTo(bb)
+    local black, white = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
+    local W, H, m = self.dimen.w, self.dimen.h, S(16)
+    self.zones = {}
+    bb:paintRect(0, 0, W, H, white)
+    label(bb, _("Edit homescreen"), 0, S(28), W, 22, black)
+    local half = math.floor((W - 2 * m) / 2)
+    for i, tab in ipairs({ { "apps", _("Apps") }, { "widgets", _("Widgets") } }) do
+        self:box(bb, m + (i - 1) * half, S(52), half, S(38), self.tab == tab[1], tab[2],
+            function() self.tab, self.page = tab[1], 1 end)
+    end
+    local top, bottom = S(104), H - S(64)
+    local cell_w = math.floor((W - 2 * m) / 4)
+    local rows = math.max(1, math.floor((bottom - top) / S(112)))
+    local cell_h = math.floor((bottom - top) / rows)
+    local list = self:items()
+    self.pages = math.max(1, math.ceil(#list / (rows * 4)))
+    self.page = math.min(self.page, self.pages)
+    local Home = require("appdock_homescreen")
+    for i = 1, rows * 4 do
+        local item = list[(self.page - 1) * rows * 4 + i]
+        if not item then break end
+        local x, y = m + ((i - 1) % 4) * cell_w, top + math.floor((i - 1) / 4) * cell_h
+        local size = math.min(S(64), cell_w - S(22), cell_h - S(40))
+        local ix = x + math.floor((cell_w - size) / 2)
+        bb:paintRect(ix, y + S(10), size, size, white)
+        bb:paintBorder(ix, y + S(10), size, size, S(2), black)
+        local ok, icon = pcall(function()
+            return item.app and Home._honeycombIcon(nil, item.app, math.floor(size * .6), black)
+        end)
+        if ok and icon then
+            local off = math.floor((size - icon:getSize().w) / 2)
+            pcall(icon.paintTo, icon, bb, ix + off, y + S(10) + off)
+            if icon.free then icon:free() end
+        else
+            label(bb, item.title:match("[%z\1-\127\194-\244][\128-\191]*") or "?", ix, y + S(10) + math.floor(size / 2), size, 24, black)
+        end
+        -- round + / − badge; black means "not there yet"
+        local r, cx, cy = S(12), ix + size, y + S(12)
+        for dy = -r, r do
+            local half_w = math.floor(math.sqrt(r * r - dy * dy))
+            bb:paintRect(cx - half_w, cy + dy, half_w * 2 + 1, 1, black)
+        end
+        if item.group then
+            label(bb, "…", cx - r, cy, 2 * r, 16, white)
+        else
+            bb:paintRect(cx - S(6), cy - S(1), S(12), S(3), white)
+            if not item.on then bb:paintRect(cx - S(1), cy - S(6), S(3), S(12), white) end
+        end
+        label(bb, item.title, x + S(2), y + S(10) + size + S(14), cell_w - S(4), 13, black)
+        self.zones[#self.zones + 1] = { x, y, cell_w, cell_h, item.toggle }
+    end
+    local by, bh, q = H - S(54), S(42), math.floor((W - 2 * m) / 4)
+    self:box(bb, m, by, q - S(6), bh, false, "‹  " .. self.page .. "/" .. self.pages, function() self:turn(-1) end)
+    self:box(bb, m + q, by, q - S(6), bh, false, "›", function() self:turn(1) end)
+    self:box(bb, m + 2 * q, by, q - S(6), bh, false, _("New group"), function()
+        self:onClose()
+        self.manager.start_group = true
+        self.manager:showDialog()
+    end)
+    self:box(bb, m + 3 * q, by, q, bh, true, _("Done"), function() self:onClose() end)
+end
+
+function Grid:turn(step)
+    self.page = (self.page - 1 + step) % (self.pages or 1) + 1
+end
+
+function Grid:onTap(_, ges)
+    local p = ges.pos
+    for _, z in ipairs(self.zones) do
+        if p.x >= z[1] and p.x < z[1] + z[3] and p.y >= z[2] and p.y < z[2] + z[4] then
+            z[5]()
+            if not self.closed then UIManager:setDirty(self, "ui") end
+            break
+        end
+    end
+    return true
+end
+
+function Grid:onSwipe(_, ges)
+    if ges.direction == "west" then self:turn(1) elseif ges.direction == "east" then self:turn(-1) end
+    UIManager:setDirty(self, "ui")
+    return true
+end
+
+function Grid:onClose()
+    self.closed = true
+    UIManager:close(self, "full")
+    local home = self.manager.parent_home
+    if home and home.build then
+        home:build()
+        UIManager:setDirty(home, "ui")
+    end
+    return true
+end
+
+function AppDockManager:showGrid()
+    local grid = Grid:new{ manager = self }
+    UIManager:show(grid, "full")
 end
 
 function AppDockManager:showDialog()
@@ -301,6 +474,14 @@ function AppDockManager:showDialog()
         UIManager:show(dialog)
         return
     end
+
+    if self.start_group then
+        self.start_group = nil
+        showCreateGroupMenu()
+        return
+    end
+    -- without a selected group the grid editor replaces the old button list
+    do return self:showGrid() end
 
     table.insert(buttons, { { text = _("Widgets"), enabled = false } })
     local widgets = {

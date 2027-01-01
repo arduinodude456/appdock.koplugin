@@ -827,11 +827,63 @@ function M.available()
     return Proc.available()
 end
 
+-- ------------------------------------------------------------- install ----
+local NS_URL = "https://raw.githubusercontent.com/arduinodude456/DApps/main/netsurf.zip"
+
+local function say(msg, timeout)
+    local box = InfoMessage:new{ text = msg, timeout = timeout }
+    UIManager:show(box)
+    UIManager:forceRePaint()
+    return box
+end
+
+local function tx(de, en)
+    local lang = G_reader_settings and G_reader_settings:readSetting("language")
+    return type(lang) == "string" and lang:sub(1, 2) == "de" and de or en
+end
+
+function M.install()
+    require("ui/network/manager"):runWhenOnline(function()
+        local busy = say(tx("NetSurf wird geladen und installiert …\nDas kann ein paar Minuten dauern.",
+            "Downloading and installing NetSurf …\nThis can take a few minutes."))
+        local zip = "/mnt/onboard/.adds/.netsurf-download.zip"
+        local done, reason = false, nil
+        local ok, err = pcall(function()
+            local file = assert(io.open(zip, "wb"))
+            local code = select(2, require("socket.http").request{ url = NS_URL, sink = require("ltn12").sink.file(file) })
+            if code ~= 200 then reason = "HTTP " .. tostring(code); return end
+            local status = os.execute("unzip -o -q " .. shq(zip) .. " -d /mnt/onboard/.adds && chmod +x " .. shq(NS_BIN))
+            done = (status == 0 or status == true) and Proc.available() == true
+            if not done then reason = "unzip" end
+        end)
+        os.remove(zip)
+        UIManager:close(busy)
+        if ok and done then
+            say(tx("NetSurf ist installiert.", "NetSurf is installed."), 3)
+        else
+            say(tx("Installation fehlgeschlagen: ", "Installation failed: ") .. tostring(reason or err))
+        end
+    end)
+end
+
+function M.isInstalled() return Proc.available() == true end
+
+function M.offerInstall()
+    G_reader_settings:saveSetting("appdock_netsurf_asked", true)
+    UIManager:show(require("ui/widget/confirmbox"):new{
+        text = tx("NetSurf (der vollwertige Browser) ist noch nicht installiert. Jetzt herunterladen und installieren?",
+            "NetSurf (the full browser) is not installed yet. Download and install it now?"),
+        ok_text = tx("Installieren", "Install"),
+        cancel_text = tx("Nicht jetzt", "Not now"),
+        ok_callback = function() M.install() end,
+    })
+end
+
 -- Opens NetSurf full screen. `url` may be nil (blank page) or an http(s) URL.
 function M.open(url)
     local ok, err = Proc.available()
     if not ok then
-        UIManager:show(InfoMessage:new{ text = err })
+        if Device:isKobo() then M.offerInstall() else UIManager:show(InfoMessage:new{ text = err }) end
         return false
     end
     local start_url = url and toUrl(url) or "about:blank"

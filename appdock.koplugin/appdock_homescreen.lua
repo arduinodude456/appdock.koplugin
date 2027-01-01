@@ -1249,6 +1249,15 @@ function AppTile:paintTo(bb, x, y)
         end
     end
     local result = InputContainer.paintTo(self, bb, x, y)
+    self.remove_badge = nil
+    if self.home and self.home.edit_mode and not self.is_dock_item and not self.app.is_group
+            and self.app.id ~= "dapp:dguard" then
+        local r = math.max(scale(11), math.floor(self.tile_size * .16))
+        local cx, cy = x + math.floor((self.dimen.w + self.tile_size) / 2) - math.floor(r / 2), y + math.floor(r / 2)
+        paintBadgeCircle(bb, cx, cy, r, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(cx - math.floor(r * .6), cy - scale(2), math.floor(r * 1.2), scale(4), Blitbuffer.COLOR_WHITE)
+        self.remove_badge = { x = cx - r * 1.6, y = cy - r * 1.6, w = r * 3.2, h = r * 3.2 }
+    end
     local unread_count = self.appdock and self.app and self.appdock.getUnreadNotificationCountForApp
         and self.appdock:getUnreadNotificationCountForApp(self.app.id) or 0
     if self.app and self.app.is_group and self.appdock and self.appdock.getUnreadNotificationCountForApp then
@@ -1268,9 +1277,17 @@ function AppTile:paintTo(bb, x, y)
     return result
 end
 
-function AppTile:onTapSelectAppTile()
+function AppTile:onTapSelectAppTile(_, ges)
     if self.home and self.home.edit_mode then
         if self.is_dock_item then return true end
+        local b, pos = self.remove_badge, ges and ges.pos
+        if b and pos and pos.x >= b.x and pos.x < b.x + b.w and pos.y >= b.y and pos.y < b.y + b.h then
+            self.appdock:togglePinned(self.app.id)
+            self.home.selected_app_id = nil
+            self.home:build()
+            UIManager:setDirty(self.home, "ui")
+            return true
+        end
         self.home.selected_app_id = self.app.id
         self.home:build()
         UIManager:setDirty(self.home, "ui")
@@ -2128,7 +2145,7 @@ function AppDockHomeScreen:_buildSimpleMode(width, height)
     self:_addTopSystemLine(dashboard, width, margin)
     if grid_y > scale(58) then
         table.insert(dashboard, TextWidget:new{
-            text = self.edit_mode and _("Drag apps to move · tap Done to finish") or appSectionLabel(#apps),
+            text = self.edit_mode and _("Drag to move · − removes") or appSectionLabel(#apps),
             face = Font:getFace("smallinfofont", Theme.adjustText(self.appdock, scale(14), scale(10))),
             fgcolor = PALETTE.on_surface_variant,
             bold = true,
@@ -2137,6 +2154,14 @@ function AppDockHomeScreen:_buildSimpleMode(width, height)
             overlap_offset = { margin, margin + scale(38) },
         })
     end
+        if self.edit_mode then
+            local add = HomeEditButton:new{
+                home = self, title = "+ Apps", width = scale(88), height = scale(32),
+                overlap_offset = { width - margin - scale(174), margin + scale(38) },
+            }
+            add.onTapToggleHomeEdit = function() self.appdock:showManager(self); return true end
+            table.insert(dashboard, add)
+        end
         table.insert(dashboard, HomeEditButton:new{
             home = self, title = self.edit_mode and _("Done") or _("Edit"), width = scale(78), height = scale(32),
             overlap_offset = { width - margin - scale(78), margin + scale(38) },

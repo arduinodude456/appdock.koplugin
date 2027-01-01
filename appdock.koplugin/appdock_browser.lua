@@ -1119,6 +1119,8 @@ function Browser:buildPane(instance, context)
         state.netsurf_auto_opened = true
         UIManager:nextTick(function()
             if state.is_home and not state.loading_query then
+                -- ask only once; the NetSurf button offers it again
+                if not NetSurf.isInstalled() and G_reader_settings:isTrue("appdock_netsurf_asked") then return end
                 NetSurf.open(state.url or "https://duckduckgo.com/")
             end
         end)
