@@ -12,7 +12,7 @@ if MODULE_DIR ~= "" and not package.path:find(MODULE_DIR .. "?.lua", 1, true) th
 end
 -- assigned further down; declared here so the event handlers above it see it
 local shortcutCall
-local APPDOCK_RELEASE = "10.0.11"
+local APPDOCK_RELEASE = "10.0.12"
 local AppDockRecovery
 local recovery_context
 do
@@ -2187,7 +2187,7 @@ function AppDock:getAppCatalog()
     -- Every shortcut can be pinned to the homescreen like an app.
     local ok, Core = pcall(require, "appdock_shortcuts_core")
     if ok and type(Core) == "table" then
-        for _, item in ipairs(Core.load().shortcuts) do
+        for _index, item in ipairs(Core.load().shortcuts) do
             local id = "shortcut:" .. item.id
             catalog[id] = { id = id, title = item.name, subtitle = _("Shortcut"), logo = "tasks", symbol = "▶",
                 kind = "shortcut", shortcut_id = item.id }

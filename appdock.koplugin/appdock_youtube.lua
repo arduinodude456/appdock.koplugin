@@ -2515,7 +2515,7 @@ function YouTube:_tick(instance, context)
             return
         end
         local tick_started = os.clock()
-        for _ = 1, VIDEO_MAX_FRAMES_PER_TICK do
+        for _index = 1, VIDEO_MAX_FRAMES_PER_TICK do
             local frame
             if job.read_pos + job.frame_bytes - 1 <= #job.read_buffer then
                 frame = job.read_buffer:sub(job.read_pos, job.read_pos + job.frame_bytes - 1)

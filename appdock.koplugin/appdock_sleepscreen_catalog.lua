@@ -194,7 +194,7 @@ local function packagePreviewPaths(state, package)
     local directory = base .. "/" .. session
     if not lfs.mkdir(directory) then return nil, _("Could not create preview session.") end
     local paths = {}
-    for _, asset in ipairs(definition.assets) do
+    for _index, asset in ipairs(definition.assets) do
         local path = directory .. "/preview_" .. asset.id .. "." .. asset.extension
         local file = io.open(path, "wb")
         if not file then

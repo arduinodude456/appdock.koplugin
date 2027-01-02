@@ -89,7 +89,8 @@ local function warp(dst, face, cx, cy, w, hl, hr, radius, side, shadow, depth, d
     local unit = bytes == 3 and 1 or bytes
     local n = bytes == 3 and 3 or 1
     local src, out = ffi.cast(ctype, face.data), ffi.cast(ctype, dst.data)
-    local sstride, dstride = floor(face.stride / unit), floor(dst.stride / unit)
+    -- stride is an FFI integer (cdata); math.floor only accepts Lua numbers
+    local sstride, dstride = floor(tonumber(face.stride) / unit), floor(tonumber(dst.stride) / unit)
     local side_p = side and ffi.cast(ctype, side.data)
     local shade_p = shadow and ffi.cast(ctype, shadow.data)
     local function plane(p, px, y1, y2)
