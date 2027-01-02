@@ -12,7 +12,7 @@ if MODULE_DIR ~= "" and not package.path:find(MODULE_DIR .. "?.lua", 1, true) th
 end
 -- assigned further down; declared here so the event handlers above it see it
 local shortcutCall
-local APPDOCK_RELEASE = "10.0.12"
+local APPDOCK_RELEASE = "10.0.13"
 local AppDockRecovery
 local recovery_context
 do

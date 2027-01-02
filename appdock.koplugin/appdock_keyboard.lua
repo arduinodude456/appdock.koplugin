@@ -2156,6 +2156,8 @@ function Keyboard.attach(dialog, options)
                 -- not receive a second UIManager:close call.
                 if callback and not dialog_was_closed and dialog._closed ~= true then
                     pcall(callback)
+                elseif dialog.dismiss_callback then
+                    pcall(dialog.dismiss_callback)
                 end
             end,
             on_submit = function(value)
@@ -2170,7 +2172,12 @@ function Keyboard.attach(dialog, options)
             pcall(function() require("logger").warn("AppDock keyboard failed:", keyboard) end)
             return false
         end
-        if not dialog_was_closed then UIManager:close(dialog) end
+        -- Swapping the dialog for the keyboard is not a dismissal. Without this
+        -- the caller would treat the input as cancelled and ignore "Done".
+        if not dialog_was_closed then
+            dialog._dismissed = true
+            UIManager:close(dialog)
+        end
         active_keyboard = keyboard
         UIManager:show(keyboard, keyboard._dither and "fast" or nil, keyboard._dither and keyboard.dimen or nil)
         return true
@@ -2217,6 +2224,8 @@ function Keyboard:onCloseWidget()
         self._double_tap_changed = false
     end
     flushPersisted()
+    -- closing alone does not refresh E-Ink: without this the keys stay visible
+    if self.dimen then UIManager:setDirty(nil, "ui", self.dimen) end
     return true
 end
 
