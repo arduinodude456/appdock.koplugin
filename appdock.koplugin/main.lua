@@ -4,7 +4,15 @@ It exposes selected KOReader plugin menu actions as configurable app tiles.
 --]]--
 
 local MODULE_DIR = (debug.getinfo(1, "S").source:sub(2):match("(.*/)") or "")
-local APPDOCK_RELEASE = "10.0.10"
+-- KOReader may drop the plugin directory from package.path after loading, which
+-- breaks modules that are only required later (e.g. Shortcuts). Keep it, appended
+-- so it never shadows KOReader's own modules.
+if MODULE_DIR ~= "" and not package.path:find(MODULE_DIR .. "?.lua", 1, true) then
+    package.path = package.path .. ";" .. MODULE_DIR .. "?.lua"
+end
+-- assigned further down; declared here so the event handlers above it see it
+local shortcutCall
+local APPDOCK_RELEASE = "10.0.11"
 local AppDockRecovery
 local recovery_context
 do
@@ -399,7 +407,7 @@ function AppDock:askStandby()
 end
 
 -- Shortcuts automations. Like the health hooks they never consume events.
-local function shortcutCall(name, ...)
+function shortcutCall(name, ...)
     local ok, Core = pcall(require, "appdock_shortcuts_core")
     if ok and type(Core[name]) == "function" then pcall(Core[name], ...) end
 end

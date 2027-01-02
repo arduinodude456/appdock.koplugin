@@ -3218,7 +3218,7 @@ function DAppManager:_newContext(host, instance, assigned_dimen)
 end
 
 local function conciseDAppError(value)
-    return tostring(value or "unknown error"):gsub("[%c%s]+", " "):sub(1, 160)
+    return tostring(value or "unknown error"):gsub("[%c%s]+", " "):sub(1, 600)
 end
 
 -- Store DApps and optional plugin hosts are extension boundaries.  A broken
@@ -3242,10 +3242,14 @@ function DAppManager:_buildFailurePane(instance, context, err)
         face = Font:getFace("cfont", scale(17)), fgcolor = PALETTE.on_surface,
         bold = true, max_width = width - margin * 2, padding = 0,
     }
-    local body_widget = TextWidget:new{
+    -- TextBoxWidget wraps; the height limit keeps room for title and button.
+    local body_widget = AppDockText.TextBoxWidget:new{
         text = string.format(_("AppDock isolated an error in this app. Other apps and your local settings are still available.\nDetails: %s"), conciseDAppError(err)),
         face = Font:getFace("smallinfofont", scale(13)), fgcolor = PALETTE.on_variant,
-        max_width = width - margin * 2, padding = 0,
+        bgcolor = PALETTE.surface,
+        width = math.max(1, width - margin * 4),
+        height = math.max(scale(40), height - margin * 2 - scale(110)),
+        height_adjust = true, height_overflow_show_ellipsis = true,
     }
     local retry_width = math.min(width - margin * 2, scale(150))
     local retry = ActionChip:new{
