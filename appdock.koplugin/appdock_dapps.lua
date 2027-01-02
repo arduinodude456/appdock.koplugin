@@ -2102,6 +2102,19 @@ function DAppManager:_registerBuiltins()
             return self.dguard:buildPane(instance, context)
         end,
     }
+    self.definitions.shortcuts = {
+        id = "shortcuts",
+        title = _("Shortcuts"),
+        subtitle = _("Automate AppDock with blocks"),
+        symbol = "▶",
+        logo = "tasks",
+        buildPane = function(instance, context)
+            return require("appdock_shortcuts").buildPane(self.appdock, instance, context)
+        end,
+        onBack = function(instance)
+            return require("appdock_shortcuts").onBack(instance)
+        end,
+    }
     self.definitions.settings = {
         id = "settings",
         title = _("Settings"),
@@ -3532,6 +3545,7 @@ function DAppManager:_activateNow(id, home, instance)
     local host = DAppHost:new{ manager = self, dapp_id = id, dapp_ids = { id }, split = false }
     self.active_host = host
     UIManager:show(host)
+    pcall(function() require("appdock_shortcuts_core").appEvent(true, id) end)
     -- Every launch route ends here, so play time is counted for all of them.
     pcall(function()
         if require("appdock_gameshub").isGame(self.appdock, "dapp:" .. id) then
@@ -3736,6 +3750,9 @@ function DAppManager:startSplit(first_id, second_id)
 end
 
 function DAppManager:detachHost(host)
+    if host and self.active_host == host then
+        pcall(function() require("appdock_shortcuts_core").appEvent(false, self.active_id) end)
+    end
     if self.active_host ~= host then return end
     for _, id in ipairs(host.dapp_ids or { self.active_id }) do
         local instance = self.instances[id]

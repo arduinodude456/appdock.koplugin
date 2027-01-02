@@ -260,6 +260,8 @@ function AppDock:init()
     if health_ok and Health and Health.attach then pcall(Health.attach, self) end
     -- Wecker/Timer laufen unabhaengig von der Uhr-App.
     pcall(function() require("appdock_clock").start(self) end)
+    -- Shortcuts: automations and timed triggers.
+    pcall(function() require("appdock_shortcuts_core").install(self) end)
     UIManager:nextTick(function()
         local manager = self:getDAppManager()
         if manager and manager.runPermittedAutostarts then manager:runPermittedAutostarts() end
@@ -304,10 +306,22 @@ local function healthCall(self, name, ...)
     if ok and Health and type(Health[name]) == "function" then pcall(Health[name], self.health_state, ...) end
 end
 
-function AppDock:onReaderReady() healthCall(self, "touch") end
+-- For games and DApps: score automations ("Game reports score >= N").
+function AppDock:reportScore(game, score) shortcutCall("reportScore", game, score) end
+
+function AppDock:onNetworkConnected() shortcutCall("fire", "online") end
+function AppDock:onNetworkDisconnected() shortcutCall("fire", "offline") end
+
+function AppDock:onReaderReady()
+    healthCall(self, "touch")
+    shortcutCall("fire", "book_open")
+end
 function AppDock:onPageUpdate() healthCall(self, "touch") end
 function AppDock:onPosUpdate() healthCall(self, "touch") end
-function AppDock:onCloseDocument() healthCall(self, "onCloseDocument") end
+function AppDock:onCloseDocument()
+    healthCall(self, "onCloseDocument")
+    shortcutCall("fire", "book_close")
+end
 
 -- Standby while charging (9.9.0) --------------------------------------------
 -- When the charger is plugged in, AppDock offers its standby screen: the
@@ -384,9 +398,16 @@ function AppDock:askStandby()
     UIManager:show(prompt)
 end
 
+-- Shortcuts automations. Like the health hooks they never consume events.
+local function shortcutCall(name, ...)
+    local ok, Core = pcall(require, "appdock_shortcuts_core")
+    if ok and type(Core[name]) == "function" then pcall(Core[name], ...) end
+end
+
 function AppDock:_onChargerPlugged()
     if self._was_charging then return end
     self._was_charging = true
+    shortcutCall("fire", "charge")
     local mode = self:getStandbyMode()
     if mode == "off" or self._standby_widget or self._standby_prompt then return end
     -- Never interrupt a book; the Standby tile / setting still works there.
@@ -397,6 +418,7 @@ end
 function AppDock:_onChargerUnplugged()
     if not self._was_charging then return end
     self._was_charging = false
+    shortcutCall("fire", "uncharge")
     -- Leaving the charger ends standby by itself.
     if self._standby_widget or self._standby_prompt then self:closeStandby() end
 end
@@ -421,6 +443,7 @@ end
 function AppDock:onSuspend()
     -- Nothing in here may raise: an error inside a Suspend handler takes the
     -- whole reader down right as it goes to sleep.
+    shortcutCall("fire", "sleep")
     pcall(function() require("appdock_boost").restore() end)
     pcall(function() require("appdock_smooth").pause() end)
     healthCall(self, "onSuspend")
@@ -449,6 +472,7 @@ function AppDock:onResume()
     pcall(function() require("appdock_clock").onResume() end)
     local ok, SleepScreen = pcall(require, "appdock_sleepscreen")
     if ok and SleepScreen and SleepScreen.close then SleepScreen.close() end
+    shortcutCall("fire", "wake")
     if not self._lock_after_resume then return end
     self._lock_after_resume = false
     -- After "Exit" the reader chose plain KOReader; do not pull AppDock back
@@ -2152,6 +2176,15 @@ function AppDock:getAppCatalog()
     for _, app in ipairs(self:getPluginApps()) do
         catalog[app.id] = app
     end
+    -- Every shortcut can be pinned to the homescreen like an app.
+    local ok, Core = pcall(require, "appdock_shortcuts_core")
+    if ok and type(Core) == "table" then
+        for _, item in ipairs(Core.load().shortcuts) do
+            local id = "shortcut:" .. item.id
+            catalog[id] = { id = id, title = item.name, subtitle = _("Shortcut"), logo = "tasks", symbol = "▶",
+                kind = "shortcut", shortcut_id = item.id }
+        end
+    end
     return catalog
 end
 
@@ -2662,6 +2695,11 @@ end
 -- Starts an app. The logo animation (appdock_effects) plays first for apps
 -- that leave the homescreen; the real start happens when it is done.
 function AppDock:launchApp(app, home)
+    -- A shortcut runs in place: nothing is closed and no launch animation plays.
+    if app.kind == "shortcut" then
+        shortcutCall("run", app.shortcut_id)
+        return true
+    end
     local stays = app.id == "system:manage" or app.id == "system:open_apps" or app.id == "system:exit" or app.id == "system:games"
     local menu = app.actions and #app.actions > 1
     if not stays and not menu and not self._launch_anim_running and home then

@@ -266,6 +266,24 @@ local Pen = { installed = false, button = nil }
 
 local Shape = require("appdock_inkhelp").shape
 
+-- What the pen menu offers; chosen in Shortcuts > InkTools.
+function Pen.items()
+    local builtin = { shot = "Screenshot", scribble = "Scribble", part = tx("Teil-Screenshot", "Partial screenshot") }
+    local out = {}
+    pcall(function()
+        local Core = require("appdock_shortcuts_core")
+        for _, id in ipairs(Core.load().ink) do
+            local s = type(id) == "number" and Core.find(id)
+            if builtin[id] then out[#out + 1] = { builtin[id], id }
+            elseif s then out[#out + 1] = { s.name, id } end
+        end
+    end)
+    if #out == 0 then
+        for _, id in ipairs({ "shot", "scribble", "part" }) do out[#out + 1] = { builtin[id], id } end
+    end
+    return out
+end
+
 -- draw "left edge" shapes mirrored onto the right edge
 local function mirrored(bb)
     return { paintRect = function(_, x, y, w, h, c) bb:paintRect(Screen:getWidth() - x - w, y, w, h, c) end }
@@ -291,16 +309,57 @@ function Button:paintTo(bb)
     if self.t >= .97 then pencil(bb, Screen:getWidth() - floor(m.cxf), cy, m.R) end
 end
 
-local Bubble = InputContainer:extend{ anchor = nil }
+local VISIBLE, EDGE = 5, .68 -- rows on screen; size of a row that has more behind it
+
+local Bubble = InputContainer:extend{ anchor = nil, offset = 0 }
 function Bubble:init()
     self.dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
-    self.ges_events = { Pick = { GestureRange:new{ ges = "tap", range = self.dimen } } }
-    local a, w, h = self.anchor, S(230), S(52)
-    self.panel = { x = a.x - w - S(12), y = a.y + floor(a.h / 2) - floor(1.5 * h), w = w, h = 3 * h }
-    self.rows = {}
-    for i, it in ipairs({ { "Screenshot", "shot" }, { "Scribble", "scribble" }, { tx("Teil-Screenshot", "Partial screenshot"), "part" } }) do
-        self.rows[i] = { x = self.panel.x, y = self.panel.y + (i - 1) * h, w = w, h = h, title = it[1], id = it[2] }
+    self.ges_events = {
+        Pick = { GestureRange:new{ ges = "tap", range = self.dimen } },
+        Scroll = { GestureRange:new{ ges = "swipe", range = self.dimen } },
+    }
+    local a, w = self.anchor, S(230)
+    self.items = Pen.items()
+    local shown = min(VISIBLE, #self.items)
+    self.row_h = min(S(52), floor((Screen:getHeight() - S(40)) / shown))
+    local height = shown * self.row_h
+    local top = a.y + floor(a.h / 2) - floor(height / 2)
+    top = max(S(8), min(Screen:getHeight() - height - S(8), top))
+    self.panel = { x = a.x - w - S(12), y = top, w = w, h = height }
+    self.offset = 0
+    self:layout()
+end
+-- The panel keeps its size while scrolling. The first and last row shrink as
+-- long as there are more entries beyond them, so the list reads as scrollable.
+function Bubble:layout()
+    local p, shown = self.panel, min(VISIBLE, #self.items)
+    local above, below = self.offset > 0, self.offset + shown < #self.items
+    local weights, total = {}, 0
+    for i = 1, shown do
+        weights[i] = ((i == 1 and above) or (i == shown and below)) and EDGE or 1
+        total = total + weights[i]
     end
+    self.rows = {}
+    local y, sum = p.y, 0
+    for i = 1, shown do
+        sum = sum + weights[i]
+        local bottom = p.y + floor(p.h * sum / total + .5)
+        local it = self.items[self.offset + i]
+        self.rows[i] = { x = p.x, y = y, w = p.w, h = bottom - y, title = it[1], id = it[2], small = weights[i] < 1 }
+        y = bottom
+    end
+end
+function Bubble:onScroll(_, ges)
+    local step = ges.direction == "north" and 1 or ges.direction == "south" and -1
+    if not step then return true end
+    local far = max(1, floor((ges.distance or 0) / self.row_h))
+    local offset = max(0, min(#self.items - VISIBLE, self.offset + step * far))
+    if offset ~= self.offset then
+        self.offset = offset
+        self:layout()
+        UIManager:setDirty(self, "ui")
+    end
+    return true
 end
 function Bubble:paintTo(bb)
     local p, b, tail = self.panel, max(3, S(3)), S(16)
@@ -314,14 +373,18 @@ function Bubble:paintTo(bb)
     for dy = -tail + b, tail - b do bb:paintRect(right - b - 1, cy + dy, tail - math.abs(dy) - b + 1, 1, WHITE) end
     for i, row in ipairs(self.rows) do
         if i > 1 then bb:paintRect(row.x + S(14), row.y, row.w - S(28), S(1), BLACK) end
-        label(bb, row.title, row.x, row.y, row.w, row.h, 18, BLACK)
+        label(bb, row.title, row.x, row.y, row.w, row.h, row.small and 13 or 18, BLACK)
     end
 end
 function Bubble:onPick(_, ges)
     local chosen
     for _, row in ipairs(self.rows) do if hit(row, ges.pos) then chosen = row.id end end
     UIManager:close(self, "ui")
-    if chosen then UIManager:scheduleIn(.4, function() Pen.capture(chosen) end) end
+    if type(chosen) == "number" then
+        UIManager:scheduleIn(.4, function() require("appdock_shortcuts_core").run(chosen) end)
+    elseif chosen then
+        UIManager:scheduleIn(.4, function() Pen.capture(chosen) end)
+    end
     return true
 end
 

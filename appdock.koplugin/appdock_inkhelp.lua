@@ -52,6 +52,8 @@ local HELP = {
         en = "Use the on-screen buttons to play. Back quits the game." },
     dguard = { de = "Zeigt den Schutzstatus deiner DApps. Tippe einen Eintrag, um Rechte zu ändern.",
         en = "Shows the protection status of your DApps. Tap an entry to change its permissions." },
+    shortcuts = { de = "Tippe eine Kachel zum Starten, ••• zum Bearbeiten. Unter Automation läuft ein Kurzbefehl von selbst, unter InkTools kommt er ins Stift-Menü.",
+        en = "Tap a tile to run it, ••• to edit. Automation runs a shortcut by itself, InkTools puts it into the pen menu." },
     settings = { de = "Tippe eine Kategorie, um Einstellungen zu ändern. Oben kannst du nach Einstellungen suchen.",
         en = "Tap a category to change settings. Use the search at the top to find a setting." },
     analog_clock = { de = "Zeigt die aktuelle Uhrzeit. Tippe, um die Anzeige zu wechseln.",
